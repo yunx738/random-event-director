@@ -1,8 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { install } from '../index.js';
 import { placeEventInMessages } from '../outgoing-injection.js';
-import { glueOutgoingPrompt } from '../../.research/oracle-glue-84884.mjs';
+
+// Keep the captured message boundaries portable. In the development checkout,
+// also verify each boundary against the original Story Oracle 84884eb function.
+const reference = new URL('../../.research/oracle-glue-84884.mjs', import.meta.url);
+const oracle = existsSync(reference) ? await import(reference.href) : null;
+function verifyOracle(input, intensity, expected) {
+    if (!oracle) return;
+    const moved = oracle.glueOutgoingPrompt(input, { directive: '神谕指令', pulse: '落拍协议' }, { intensity });
+    assert.equal(moved.reason, 'ok');
+    assert.deepEqual(moved.chat, expected);
+}
 
 const count = (messages, text) => messages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content : (JSON.stringify(m.content) || '')).split(text).length - 1, 0);
 function fixture({ writeFails = false } = {}) {
@@ -10,6 +21,7 @@ function fixture({ writeFails = false } = {}) {
     const names = ['GENERATION_STARTED', 'GENERATION_STOPPED', 'GENERATION_ENDED', 'MESSAGE_RECEIVED', 'CHAT_CHANGED',
         'GENERATE_AFTER_DATA', 'CHAT_COMPLETION_SETTINGS_READY', 'CHAT_COMPLETION_PROMPT_READY'];
     const bus = { on(name, fn) { handlers.set(name, [...(handlers.get(name) || []), fn]); },
+        makeFirst(name, fn) { handlers.set(name, [fn, ...(handlers.get(name) || []).filter(x => x !== fn)]); },
         makeLast(name, fn) { handlers.set(name, [...(handlers.get(name) || []).filter(x => x !== fn), fn]); },
         removeListener(name, fn) { handlers.set(name, (handlers.get(name) || []).filter(x => x !== fn)); } };
     const ctx = { characterId: 0, characters: [{ avatar: 'a' }], chatId: 'A', chatMetadata: {},
@@ -19,6 +31,7 @@ function fixture({ writeFails = false } = {}) {
     const instance = install({ getContext: () => ctx }, { querySelector: () => null });
     const d = instance.director; d.defer = () => {}; d.log = () => {}; d.rng = () => 0;
     const s = d.state(); s.enabled = true; s.triggerProbability = 100;
+    s.injectionMode = 'user'; s.forceInjection = false;
     s.eventPool = [{ id: 'event-1', title: '敲门', content: '门外响起三声敲门声。', weight: 10, status: 'available' }];
     const emit = (name, ...args) => [...(handlers.get(name) || [])].forEach(fn => fn(...args));
     const start = (intercept = true) => {
@@ -27,8 +40,13 @@ function fixture({ writeFails = false } = {}) {
         return d.run.cycleKey ? s.cycles[d.run.cycleKey]?.injection : '';
     };
     const final = payload => emit('CHAT_COMPLETION_SETTINGS_READY', payload);
+    // Both hosts filter the assembled array but keep its message objects.
+    const sendMain = payload => {
+        emit('GENERATE_AFTER_DATA', { prompt: payload.messages.slice() }, false);
+        final(payload);
+    };
     const reply = () => { ctx.chat.push({ is_user: false, mes: '回答', gen_finished: 'done' }); emit('MESSAGE_RECEIVED', ctx.chat.length - 1, 'normal'); };
-    return { ctx, d, s, bus, emit, start, final, reply, log: instance.diagnostics, dispose: instance.dispose, handlers };
+    return { ctx, d, s, bus, emit, start, final, sendMain, reply, log: instance.diagnostics, dispose: instance.dispose, handlers };
 }
 function scenario(name, fn, options) { test(name, () => { const f = fixture(options); try { fn(f); } finally { f.dispose(); } }); }
 
@@ -44,28 +62,34 @@ test('消息整理：只移动完整事件块，保留同一 system 中的神谕
     assert.equal(placed[0].content, '初月完整指令\n\n\n  玩家原文');
 });
 
-test('真实神谕函数兼容：两种处理顺序都保留大纲、顶部和尾部协议，初月恰好一份', () => {
+test('神谕兼容：两种处理顺序都保留大纲、顶部和尾部协议，初月恰好一份', () => {
     const directive = '神谕指令', pulse = '落拍协议', injection = '初月完整指令';
     const original = [{ role: 'system', content: '基础规则' }, { role: 'user', content: '玩家原文' },
         { role: 'system', content: `${directive}\n${injection}` }, { role: 'system', content: pulse }];
-    const oracleFirst = glueOutgoingPrompt(original, { directive, pulse }, { intensity: 'push' });
-    assert.equal(oracleFirst.reason, 'ok');
-    const oursLast = placeEventInMessages(oracleFirst.chat, injection).messages;
+    const oracleFirst = [{ role: 'system', content: '基础规则\n\n落拍协议' },
+        { role: 'user', content: '神谕指令\n\n玩家原文\n\n落拍协议' }, { role: 'system', content: injection }];
+    verifyOracle(original, 'push', oracleFirst);
+    const oursLast = placeEventInMessages(oracleFirst, injection).messages;
     assert.equal(count(oursLast, injection), 1); assert.equal(count(oursLast, directive), 1); assert.equal(count(oursLast, pulse), 2);
     assert.ok(oursLast[0].content.endsWith(pulse)); assert.ok(oursLast.findLast(m => m.role === 'user').content.endsWith(pulse));
     const oursFirst = placeEventInMessages(original, injection).messages;
-    const oracleLast = glueOutgoingPrompt(oursFirst, { directive, pulse }, { intensity: 'push' });
-    assert.equal(oracleLast.reason, 'ok'); assert.equal(count(oracleLast.chat, injection), 1);
-    assert.equal(count(oracleLast.chat, directive), 1); assert.equal(count(oracleLast.chat, pulse), 2);
+    assert.deepEqual(oursFirst, [{ role: 'system', content: '基础规则' },
+        { role: 'user', content: '初月完整指令\n\n玩家原文' },
+        { role: 'system', content: directive }, { role: 'system', content: pulse }]);
+    verifyOracle(oursFirst, 'push', [{ role: 'system', content: '基础规则\n\n落拍协议' },
+        { role: 'user', content: '神谕指令\n\n初月完整指令\n\n玩家原文\n\n落拍协议' }]);
 });
 
-test('真实神谕普通强度与开口预填：初月不破坏它的协议计数和预设尾巴', () => {
+test('神谕普通强度与开口预填：初月不破坏它的协议计数和预设尾巴', () => {
     const original = [{ role: 'system', content: '基础规则' }, { role: 'user', content: '真实玩家输入' },
         { role: 'system', content: '神谕指令\n初月完整指令' }, { role: 'system', content: '落拍协议' },
         { role: 'user', content: 'Model:<thinking>' }];
-    const moved = glueOutgoingPrompt(original, { directive: '神谕指令', pulse: '落拍协议' }, { intensity: 'normal' });
-    assert.equal(moved.reason, 'ok'); const ours = placeEventInMessages(moved.chat, '初月完整指令');
-    assert.equal(ours.messages.at(-1).content, moved.chat.at(-1).content);
+    const moved = [{ role: 'system', content: '基础规则\n\n落拍协议' },
+        { role: 'user', content: '真实玩家输入\n\n神谕指令' }, { role: 'system', content: '初月完整指令' },
+        { role: 'user', content: '落拍协议\n\nModel:<thinking>' }];
+    verifyOracle(original, 'normal', moved);
+    const ours = placeEventInMessages(moved, '初月完整指令');
+    assert.equal(ours.messages.at(-1).content, moved.at(-1).content);
     assert.ok(ours.messages[1].content.startsWith('初月完整指令')); assert.equal(count(ours.messages, '落拍协议'), 2);
 });
 
@@ -91,7 +115,7 @@ test('缺失或重复事件：补回/合并为一次；非完整块、变形和�
 scenario('原生链路：后注册插件抹掉事件后，发送前补回且成功回复才消费', f => {
     f.bus.on('CHAT_COMPLETION_SETTINGS_READY', payload => { payload.messages = [{ role: 'system', content: '其他插件大纲' }, { role: 'user', content: '玩家原文' }]; });
     const injection = f.start(), pending = f.s.pendingEvent;
-    const payload = { type: undefined, messages: [{ role: 'system', content: injection }] }; f.final(payload);
+    const payload = { type: undefined, messages: [{ role: 'system', content: injection }] }; f.sendMain(payload);
     const wire = JSON.parse(JSON.stringify(payload)); assert.ok(wire.messages[1].content.startsWith(injection)); assert.equal(wire.messages[0].content, '其他插件大纲');
     assert.equal(f.s.pendingEvent, pending); assert.equal(f.d.run.requestStatus, 'present');
     f.reply(); assert.equal(f.s.pendingEvent, null); assert.equal(f.s.recentEvent.id, 'event-1');
@@ -99,20 +123,21 @@ scenario('原生链路：后注册插件抹掉事件后，发送前补回且成�
 
 scenario('链路中途登记的发送前监听：组装结束后重新排尾，依旧补回事件', f => {
     f.bus.on('GENERATE_AFTER_DATA', () => f.bus.on('CHAT_COMPLETION_SETTINGS_READY', data => { data.messages = [{ role: 'user', content: '后注册插件的结果' }]; }));
-    const injection = f.start(); f.emit('GENERATE_AFTER_DATA', { prompt: [{ role: 'system', content: injection }] }, false);
-    const payload = { type: 'normal', messages: [] }; f.final(payload); assert.equal(payload.messages[0].content, `${injection}\n\n后注册插件的结果`);
+    const injection = f.start();
+    const payload = { type: 'normal', messages: [{ role: 'system', content: injection }] }; f.sendMain(payload);
+    assert.equal(payload.messages[0].content, `${injection}\n\n后注册插件的结果`);
 });
 
 scenario('未执行原生拦截器：发送前沿用原有概率选择一次，失败的提示词接口也能补救', f => {
     f.start(false); const payload = { type: 'normal', messages: [{ role: 'user', content: '玩家原文' }] };
-    f.final(payload); assert.ok(f.s.pendingEvent); const injection = f.s.pendingEvent.injection;
+    f.sendMain(payload); assert.ok(f.s.pendingEvent); const injection = f.s.pendingEvent.injection;
     assert.ok(payload.messages[0].content.startsWith(injection)); assert.equal(f.d.run.injected, true);
     const cycle = f.d.run.cycleKey; f.final(payload); assert.equal(f.d.run.cycleKey, cycle); assert.equal(count(payload.messages, injection), 1);
 }, { writeFails: true });
 
 scenario('发送前未抽中：仍遵守概率，不强行使用事件池', f => {
     f.s.triggerProbability = 0; f.start(false);
-    const payload = { type: 'normal', messages: [{ role: 'user', content: '玩家原文' }] }; f.final(payload);
+    const payload = { type: 'normal', messages: [{ role: 'user', content: '玩家原文' }] }; f.sendMain(payload);
     assert.equal(payload.messages[0].content, '玩家原文'); assert.equal(f.s.pendingEvent, null); assert.equal(f.s.eventPool.length, 1);
 });
 
@@ -132,16 +157,17 @@ scenario('停止、停用和切换聊天：不会把旧回合补进新的请求'
 
 scenario('数据不可写：不误报成功，不消费事件；关闭增强则只检测不补写', f => {
     f.start(); const readonly = Object.freeze({ type: 'normal', messages: [{ role: 'user', content: '原文' }] });
-    f.final(readonly); assert.equal(f.d.run.requestStatus, 'unknown'); f.reply(); assert.ok(f.s.pendingEvent); assert.equal(f.s.recentEvent, null);
+    f.sendMain(readonly); assert.equal(f.d.run.requestStatus, 'unknown'); f.reply(); assert.ok(f.s.pendingEvent); assert.equal(f.s.recentEvent, null);
     f.start(); f.s.outgoingInjection = false;
-    const off = { type: 'normal', messages: [{ role: 'user', content: '原文' }] }; f.final(off);
+    const off = { type: 'normal', messages: [{ role: 'user', content: '原文' }] }; f.sendMain(off);
     assert.equal(off.messages[0].content, '原文'); assert.equal(f.d.run.requestStatus, 'missing');
 });
 
 scenario('重装和卸载：顺序调整不重复注册或删除其他扩展监听', f => {
     const foreign = () => {}; f.bus.on('CHAT_COMPLETION_SETTINGS_READY', foreign);
     for (let i = 0; i < 5; i++) { f.emit('GENERATION_STARTED', 'quiet', {}, false); f.emit('GENERATE_AFTER_DATA', { prompt: [] }, false); }
-    assert.equal(f.handlers.get('CHAT_COMPLETION_SETTINGS_READY').length, 2); f.dispose();
+    // Ownership capture, the foreign listener, and the final injection check.
+    assert.equal(f.handlers.get('CHAT_COMPLETION_SETTINGS_READY').length, 3); f.dispose();
     assert.deepEqual(f.handlers.get('CHAT_COMPLETION_SETTINGS_READY'), [foreign]);
 });
 
@@ -212,10 +238,10 @@ scenario('注入方式切换：保留取消后的同一事件，不在生成途�
 
 scenario('独立系统链路：最终数据不可写时保留事件，关闭增强不强行补写', f => {
     f.s.injectionMode = 'system'; f.start();
-    f.final(Object.freeze({ type: 'normal', messages: [{ role: 'user', content: '原文' }] }));
+    f.sendMain(Object.freeze({ type: 'normal', messages: [{ role: 'user', content: '原文' }] }));
     assert.equal(f.d.run.requestStatus, 'unknown'); f.reply(); assert.ok(f.s.pendingEvent);
     f.start(); f.s.outgoingInjection = false;
-    const off = { type: 'normal', messages: [{ role: 'user', content: '原文' }] }; f.final(off);
+    const off = { type: 'normal', messages: [{ role: 'user', content: '原文' }] }; f.sendMain(off);
     assert.deepEqual(off.messages, [{ role: 'user', content: '原文' }]);
     f.reply(); assert.ok(f.s.pendingEvent);
 });

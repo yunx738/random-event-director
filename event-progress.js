@@ -1,5 +1,6 @@
 import { cleanedNarrative, hasNarrativeContent } from './story-text.js';
 import { completedStory } from './story-worldbook.js';
+import { selectedSwipe } from './floor-markers.js';
 
 export function activeTrack(s) {
     return s?.storyEpisode || s?.majorEvent || (s?.progression?.awaitingNext ? null : s?.progression);
@@ -25,7 +26,7 @@ function makeToken() {
 export function readEnding(track, message) {
     const token = track?.endToken;
     if (!token) return completedStory(message.mes);
-    const swipe = message.swipe_info?.[message.swipe_id];
+    const swipe = selectedSwipe(message);
     const found = message.mes.includes(token);
     const saved = swipe ? swipe.extra?.chuyueEnd : message.extra?.chuyueEnd;
     if (!found && saved?.token === token && saved.stamp === replyStamp(message)) return true;
@@ -43,7 +44,22 @@ export function readEnding(track, message) {
 }
 
 function replyStamp(message) {
-    return [message.swipe_id ?? 0, message.gen_started ?? '', message.mes.length, message.mes.slice(-32)].join('|');
+    // BBS may append ledger notes after the director has consumed the token.
+    const body = message.mes.replace(/\r?\n<(bbs_items|bbs_vars)>[\s\S]*?<\/\1>/gi, '');
+    return [message.swipe_id ?? 0, message.gen_started ?? '', body.length, body.slice(-32)].join('|');
+}
+
+// Both hosts splice swipe_info before emitting MESSAGE_SWIPE_DELETED, but
+// message.extra may still describe the deleted reply until MESSAGE_SWIPED.
+export function reindexEndings(message, deleted, selected) {
+    function shift(row, index) {
+        const saved = row?.extra?.chuyueEnd;
+        if (index >= deleted && saved?.stamp?.startsWith((index + 1) + '|'))
+            saved.stamp = index + saved.stamp.slice(saved.stamp.indexOf('|'));
+    }
+    if (message.extra?.chuyueEnd?.stamp?.startsWith(deleted + '|')) delete message.extra.chuyueEnd;
+    else shift(message, selected);
+    message.swipe_info?.forEach(shift);
 }
 
 export function endingPrompt(track, remind = false) {
@@ -59,7 +75,8 @@ export function endingPrompt(track, remind = false) {
 }
 
 export function validFloor(m, ended = false) {
-    return m && !m.is_user && !m.is_system && (m.gen_finished || ended) && hasNarrativeContent(m);
+    return m && !m.is_user && !m.is_system && m.extra?.bbs_internal_notice !== 'backlog'
+        && (m.gen_finished || ended) && hasNarrativeContent(m);
 }
 
 export const MIN_PROGRESS_LENGTH = 500;

@@ -49,7 +49,8 @@ const chats = ['A', 'B'].map(chatId => ({ characterId: 0, characters: [{ avatar:
     name1: '玩家', name2: '旅馆老板', mainApi: 'openai', ChatCompletionService: service,
     getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
     getPresetManager: () => ({ getPresetList: () => ({ preset_names: Object.fromEntries(Object.keys(nativePresets).map((name, index) => [name, index])) }), getCompletionPresetByName: name => structuredClone(nativePresets[name]) }),
-    chatMetadata: {}, chat: [{ is_user: true, mes: '我们在旅馆房间休息。' }] }));
+    chatMetadata: {}, chat: [{ mes: '旅馆开场白' }, { mes: '店主拿出房间钥匙。', gen_finished: 'done' },
+        { is_user: true, mes: '我们在旅馆房间休息。' }] }));
 const home = { ...chats[0], characterId: null, chatId: null, chatMetadata: {}, chat: [] };
 let selected = new URLSearchParams(location.search).has('home') ? -1 : 0, ctx = selected < 0 ? home : chats[0], ui;
 const trace = document.querySelector('#trace');
@@ -70,7 +71,7 @@ d.readMainPrompt = async (_ctx, state) => {
         ..._ctx.chat.map(m => ({ role: m.is_user ? 'user' : 'assistant', content: m.mes }))] }, state);
 };
 if (new URLSearchParams(location.search).has('major')) {
-    Object.assign(d.state(), { enabled: true, triggerProbability: 0, poolGenerated: true, poolRefreshTurns: 10,
+    Object.assign(d.state(), { enabled: true, triggerProbability: 0, poolGenerated: true, eventPoolGenerationTurn: 1,
         eventPool: [{ id: 'fixture-major', title: '秘密身份暴露', content: '有人识破了角色的秘密身份，消息开始在旅馆中传播。', severity: 'major', weight: 10, status: 'available' },
             { id: 'fixture-ordinary', title: '旅馆小插曲', content: '朋友送来一盘点心。', weight: 10, status: 'available' }] });
 }

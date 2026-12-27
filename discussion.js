@@ -39,7 +39,7 @@ export class Discussion {
         if (!s) return;
         const disc = discussionState(s); if (disc.guide) d.invalidatePool(s);
         disc.error = ''; d.save(ctx, s);
-        if (disc.guide) void this.prepareGuide();
+        if (disc.guide && !s.refillStopped) void this.prepareGuide();
     }
     canRetry(disc) {
         const messages = disc?.messages || [];
@@ -71,7 +71,7 @@ export class Discussion {
             const loading = pendingHeader(settings.headerPreset, ctx, task.controller.signal);
             if (loading) { await loading; task.controller.signal.throwIfAborted(); }
             const reference = await d.sceneReference(ctx, s, task.controller.signal);
-            const material = s.storyMode ? await d.story.materials(ctx, s, task.controller.signal, reference.preview, reference.plan, true) : null;
+            const material = s.storyMode ? await d.story.materials(ctx, s, task.controller.signal, reference.compact().text, reference.plan) : null;
             const { text: context, plan } = await d.directorScene(ctx, s, task.controller.signal, reference);
             const background = sceneData(ctx, s, context, plan);
             const messages = [...headerMessages(s.headerPreset, ctx), { role: 'system', content:

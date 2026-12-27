@@ -19,7 +19,23 @@ const WORKSPACE_KEY = 'random_event_director_workspace_ui_v1';
 const WINDOW_SIZES = new Set(['small', 'medium', 'large']);
 const STORY_PROGRESS_DURATION = 7000;
 
-export function mountWorkspace(director, context, settings, settingsHost, doc = document, refreshPanel = () => director.changed()) {
+export function mountWorkspace(director, context, settings, doc = document, refreshPanel = () => director.changed()) {
+    // Release subscriptions even if a later component or the first render fails.
+    const cleanup = [];
+    const dispose = () => {
+        while (cleanup.length) {
+            try { cleanup.pop()(); }
+            catch { console.warn('[初月] 部分窗口资源清理失败'); }
+        }
+    };
+    try {
+        const workspace = buildWorkspace(director, context, settings, doc, refreshPanel, fn => cleanup.push(fn));
+        workspace.refresh();
+        return Object.assign(workspace, { dispose });
+    } catch (error) { dispose(); throw error; }
+}
+
+function buildWorkspace(director, context, settings, doc, refreshPanel, onDispose) {
     doc.querySelector('#red_director_window')?.remove(); doc.querySelector('#red_director_entry')?.remove();
     doc.querySelector('#red_director_dice_dock')?.remove();
     doc.querySelector('#red_director_story_cue')?.remove();
@@ -91,20 +107,24 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
     window.querySelector('.red-window-tools').prepend(storyHeadSwitch);
     const storyIntro = doc.createElement('dialog'); storyIntro.id = 'red_story_intro';
     storyIntro.setAttribute('aria-labelledby', 'red_story_intro_title');
-    storyIntro.innerHTML = `<h3 id="red_story_intro_title">黄昏，从读懂世界开始</h3><p>首次使用或升级索引，需要手动读取角色卡内嵌的世界书。初月会将资料分批交给副 AI，自动选择适合这张卡的导演。没有预设剧情也可以使用。</p><p>大世界书可能需要多次调用并产生费用。中断后可以继续读取。</p><progress hidden class="red-index-progress" aria-label="世界书索引进度"></progress><p data-story-intro-status role="status" aria-live="polite"></p><div><button type="button" data-story-intro="later">稍后再读</button><button type="button" data-story-intro="read">读取世界书</button></div>`;
-    doc.body.append(storyIntro);
+    storyIntro.innerHTML = `<h3 id="red_story_intro_title">黄昏，从读懂世界开始</h3><p>首次使用需手动读取卡内世界书。初月会在本地拆分超长条目，尽量让副 AI 一次完成分类并推荐导演。资料多时可能分批调用并产生费用，中断后可继续。</p><p data-story-intro-mode></p><progress hidden class="red-index-progress" aria-label="世界书索引进度"></progress><p data-story-intro-status role="status" aria-live="polite"></p><div><button type="button" data-story-intro="later">稍后再读</button><button type="button" data-story-intro="read">读取世界书</button></div>`;
     const introRead = storyIntro.querySelector('[data-story-intro="read"]');
     const introStatus = storyIntro.querySelector('[data-story-intro-status]');
     function refreshReading(state) {
         const bar = storyIntro.querySelector('progress'), job = state?.storyDraft;
-        bar.hidden = !job;
-        if (job) { bar.max = job.entries.length; bar.value = job.rows.length; }
+        const vectors = director.fill?.vectorProgress;
+        bar.hidden = !(job || vectors);
+        if (vectors) { bar.max = vectors.total; bar.value = vectors.done; }
+        else if (job) { bar.max = job.entries.length; bar.value = job.rows.length; }
         if (director.fill?.kind === 'story-index') introStatus.textContent = indexProgress(state,director.fill);
         introRead.textContent = job ? '继续读取' : '读取世界书';
     }
     function showStoryIntro() {
         const state = director.state();
         if (disposed || !director.settingsState()?.storyMode || linked(context(),state) || indexed(state?.storyIndex)) return;
+        storyIntro.querySelector('[data-story-intro-mode]').textContent = state?.storyVectorEnabled
+            ? '本聊天已启用向量辅助。初月会将世界书分段和近期正文发给你配置的向量服务，可能额外收费。'
+            : '默认在本地定位剧情。以后可在「设置 → 玩法偏好」开启向量辅助，无需重建索引。';
         introStatus.textContent = indexProgress(state,director.fill) || (state ? '读取完成后再投掷剧情。' : '请先打开角色聊天。');
         refreshReading(state);
         introRead.disabled = !state || director.busy || Boolean(director.fill);
@@ -122,7 +142,6 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
         } catch (error) { introStatus.textContent = error.message; }
         finally { if (!disposed) { introRead.disabled = director.busy || Boolean(director.fill); refresh(); } }
     });
-    director.requestStoryReading = showStoryIntro;
     const toggleStory = () => {
         if (director.chatLoading()) return;
         if (linked(context(), director.state())) return;
@@ -134,12 +153,11 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
     storyHeadSwitch.addEventListener('click', toggleStory);
     const miniToggle = eventWindow.querySelector('.red-mini-toggle');
     miniToggle.addEventListener('pointerdown', event => event.stopPropagation());
-    doc.body.append(window, diceDock, eventWindow, storyCue);
     const floatingDie = diceDock.querySelector('.red-floating-die'), diceFeedback = diceDock.querySelector('.red-dice-feedback');
     const dockStatusCard = diceDock.querySelector('[data-major-card]');
     const storyProgressButton = diceDock.querySelector('.red-story-progress-toggle');
     const tracker = doc.createElement('div'); tracker.id = 'red_event_tracker'; tracker.hidden = true;
-    tracker.append(dockStatusCard, storyProgressButton); doc.body.append(tracker);
+    tracker.append(dockStatusCard, storyProgressButton);
     const trackHead = tracker.querySelector('.red-track-head'), trackEnd = tracker.querySelector('[data-major-action]');
     let showDetails = false;
     const storyHook = dockStatusCard.querySelector('.red-story-card-hook');
@@ -148,12 +166,13 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
     for (const die of [floatingDie, window.querySelector('[data-window="roll"]')]) die.setAttribute('aria-label', '打开骰子事件小窗');
     const entry = doc.createElement('div'); entry.id = 'red_director_entry'; entry.className = 'inline-drawer red-extension-entry';
     entry.innerHTML = `<div class="inline-drawer-toggle inline-drawer-header"><b>导演系统-初月 <small>V${CURRENT_VERSION}</small></b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content" style="display: none;"><p>和初月讨论剧情，或设置随机事件。</p><div class="red-entry-actions"><button class="menu_button menu_button_icon" type="button" data-launch="chat">打开导演系统</button><button class="menu_button menu_button_icon" type="button" data-launch="events">随机事件</button><button class="menu_button menu_button_icon" type="button" data-launch="settings">导演设置</button><button class="menu_button menu_button_icon" type="button" data-launch="logs">诊断日志</button></div></div>`;
-    settingsHost.append(entry); window.querySelector('[data-page="settings"]').append(settings); settings.open = true;
+    window.querySelector('[data-page="settings"]').append(settings); settings.open = true;
     const get = name => window.querySelector(`[data-window-role="${name}"]`);
     const personaSettings = doc.createElement('div'); personaSettings.className = 'red-persona-settings';
     personaSettings.innerHTML = '<label>新聊天默认人设<select data-window-role="default-persona" aria-label="新聊天默认人设"></select></label><p class="red-help">只影响小窗聊天口吻。当前聊天在剧情讨论页右上角选择；修改默认值只用于尚未设置人设的新聊天。</p>';
     window.querySelector('[data-page="settings"]').insertBefore(personaSettings, settings);
     const updateUI = mountUpdateUI(window, entry, context, doc);
+    onDispose(() => updateUI.dispose());
     const directory = settingsPages(window, settings, director);
     const appearanceKey = 'random_event_director_appearance';
     const replacement = doc.createElement('dialog');
@@ -164,8 +183,7 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
         <p></p>
         <div><button value="keep" autofocus>继续当前事件</button><button value="replace">重新投掷</button></div>
     </form>`;
-    doc.body.append(replacement);
-    director.confirmReplacement = (title, applyingBrief) => new Promise(resolve => {
+    const confirmReplacement = (title, applyingBrief) => new Promise(resolve => {
         replacement.querySelector('p').textContent = applyingBrief
             ? `「${title}」正在进行。是否结束当前${director.state()?.progression ? '命轨路线' : '事件'}，按本次剧情构想更新事件池并抽取新事件？`
             : '「' + title + '」正在进行。是否取消当前事件，重新生成事件池并投掷新事件？';
@@ -224,10 +242,12 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
         const manual = settings.querySelector('[data-header="manual"]');
         manual.closest('details').open = true; manual.click(); manual.scrollIntoView({block:'center'});
     });
+    onDispose(() => viewer.dispose());
     const inspect = doc.createElement('button');
     inspect.type = 'button'; inspect.textContent = '查看原始回复';
     failureActions.after(inspect); inspect.hidden = true;
     const diagnosticsUI = mountDiagnosticsUI(window.querySelector('[data-page="logs"]'), director.diagnostics, doc, viewer);
+    onDispose(() => diagnosticsUI.dispose());
     let page = 'chat', owner = null, notice = '', eventNotice = '', pendingId = null, transcriptKey = '', poolKey = '', lastFocus = null;
     let disposed = false, eventTask = null, shownFailureId = null;
     let storyProgressTurn = null, storyProgressTimer = null, storyProgressFade = null;
@@ -261,6 +281,7 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
     for (const type of ['pointerdown','pointerup','pointerleave','pointercancel']) floatingDie.addEventListener(type, wakeDice);
     const miniCanvas = floatingDie.querySelector('canvas');
     const dice = createDice(miniCanvas, button('roll').querySelector('canvas'), reducedMotion);
+    onDispose(() => dice.dispose());
     function restoreDice() {
         if (disposed || diceDock.hidden || miniCanvas.isConnected || !window.isConnected) return;
         // Reuse the original elements to preserve drag position and click handlers.
@@ -390,6 +411,7 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
     }
     setSize(context().extensionSettings?.[WORKSPACE_KEY]?.size || 'medium');
     const tour = setupTour(settings, director, context, window.querySelector('[data-tour-start]'), name => view(name, true));
+    onDispose(() => tour.dispose());
     function view(name, guided = false) {
         if (!guided) tour.stop();
         page = name;
@@ -507,6 +529,8 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
         show();
     }
     function refresh() {
+        if (disposed) return;
+        mountEntries();
         const state = director.viewState(), disc = state?.discussion, currentOwner = state?.owner || null;
         const sameChat = owner === currentOwner;
         if (!sameChat) tour.stop();
@@ -995,51 +1019,57 @@ export function mountWorkspace(director, context, settings, settingsHost, doc = 
     trackEnd.addEventListener('click', majorEnd);
     eventWindow.addEventListener('click', miniClick);
     eventWindow.addEventListener('change', miniChange);
+    const menuButton = doc.createElement('button'); menuButton.id = 'red_director_menu'; menuButton.type = 'button'; menuButton.className = 'list-group-item flex-container flexGap5';
+    menuButton.innerHTML = '<i class="fa-solid fa-moon extensionsMenuExtensionButton" aria-hidden="true"></i><span>导演系统-初月</span>';
+    const fromMenu = () => open('chat'); menuButton.addEventListener('click', fromMenu);
+    function mountEntries() {
+        if (!entry.isConnected) (doc.querySelector('#extensions_settings2') || doc.querySelector('#extensions_settings'))?.append(entry);
+        if (!menuButton.isConnected) doc.querySelector('#extensionsMenu')?.append(menuButton);
+    }
+    const Observer = doc.defaultView?.MutationObserver;
+    const observer = Observer ? new Observer(records => {
+        mountEntries();
+        if (!miniCanvas.isConnected) restoreDice();
+        else if (records.some(record => record.target === miniCanvas)) dice.redraw();
+    }) : null;
+    onDispose(() => {
+        disposed = true;
+        observer?.disconnect();
+        if (director.requestStoryReading === showStoryIntro) director.requestStoryReading = null;
+        if (director.confirmReplacement === confirmReplacement) delete director.confirmReplacement;
+        for (const node of [...surfaces, menuButton, entry]) node.remove();
+    });
+    onDispose(() => {
+        clearTimeout(idleTimer);
+        if (replacement.open) replacement.close('keep');
+        doc.defaultView.removeEventListener('pageshow', resumeDice);
+        doc.removeEventListener('visibilitychange', resumeDice);
+        resetStoryProgress();
+        hideStoryCue();
+        stopMainDrag(); stopDiceDrag(); stopStoryProgressDrag(); stopTrackDrag(); stopEventDrag();
+        doc.defaultView.removeEventListener('resize', reflow);
+        compactViewport.removeEventListener('change', refresh);
+        doc.defaultView.visualViewport?.removeEventListener('resize', reflow);
+        doc.defaultView.visualViewport?.removeEventListener('scroll', reflow);
+        trackEnd.removeEventListener('click', majorEnd);
+        eventWindow.removeEventListener('click', miniClick);
+        eventWindow.removeEventListener('change', miniChange);
+        floatingDie.removeEventListener('click', throwDice);
+        storyProgressButton.removeEventListener('click', toggleStoryProgress);
+        menuButton.removeEventListener('click', fromMenu); entry.removeEventListener('click', launch);
+        window.removeEventListener('click', click); window.removeEventListener('change', change); input.removeEventListener('keydown', keydown);
+    });
+    director.requestStoryReading = showStoryIntro;
+    director.confirmReplacement = confirmReplacement;
+    doc.body.append(...surfaces);
     doc.defaultView.addEventListener('resize', reflow);
     doc.defaultView.addEventListener('pageshow', resumeDice);
     doc.addEventListener('visibilitychange', resumeDice);
     compactViewport.addEventListener('change', refresh);
     doc.defaultView.visualViewport?.addEventListener('resize', reflow);
     doc.defaultView.visualViewport?.addEventListener('scroll', reflow);
-    const menuButton = doc.createElement('button'); menuButton.id = 'red_director_menu'; menuButton.type = 'button'; menuButton.className = 'list-group-item flex-container flexGap5';
-    menuButton.innerHTML = '<i class="fa-solid fa-moon extensionsMenuExtensionButton" aria-hidden="true"></i><span>导演系统-初月</span>';
-    const fromMenu = () => open('chat'); menuButton.addEventListener('click', fromMenu);
-    function mountMenu() { const menu = doc.querySelector('#extensionsMenu'); if (menu && !menuButton.isConnected) menu.append(menuButton); }
-    mountMenu();
-    const Observer = doc.defaultView?.MutationObserver;
-    const observer = Observer ? new Observer(records => {
-        if (!menuButton.isConnected) mountMenu();
-        if (!miniCanvas.isConnected) restoreDice();
-        else if (records.some(record => record.target === miniCanvas)) dice.redraw();
-    }) : null;
     observer?.observe(doc.body, { childList: true, subtree: true });
     // Assigning canvas width or height clears the bitmap, even for the same value.
     observer?.observe(miniCanvas, { attributes: true, attributeFilter: ['width', 'height'] });
-    refresh();
-    return { refresh, open, get hidden() { return window.hidden; }, dispose() {
-        disposed = true; dice.dispose(); clearTimeout(idleTimer);
-        if (replacement.open) replacement.close('keep');
-        replacement.remove(); delete director.confirmReplacement;
-        doc.defaultView.removeEventListener('pageshow', resumeDice);
-        doc.removeEventListener('visibilitychange', resumeDice);
-        resetStoryProgress();
-        hideStoryCue(); storyCue.remove();
-        stopMainDrag(); stopDiceDrag(); stopStoryProgressDrag(); stopTrackDrag(); tracker.remove(); stopEventDrag();
-        doc.defaultView.removeEventListener('resize', reflow);
-        compactViewport.removeEventListener('change', refresh);
-        doc.defaultView.visualViewport?.removeEventListener('resize', reflow);
-        doc.defaultView.visualViewport?.removeEventListener('scroll', reflow);
-        trackEnd.removeEventListener('click', majorEnd);
-        eventWindow.removeEventListener('click', miniClick); eventWindow.remove();
-        eventWindow.removeEventListener('change', miniChange);
-        floatingDie.removeEventListener('click', throwDice); diceDock.remove();
-        storyProgressButton.removeEventListener('click', toggleStoryProgress);
-        if (director.requestStoryReading === showStoryIntro) director.requestStoryReading = null;
-        tour.dispose(); storyIntro.remove();
-        viewer.dispose(); diagnosticsUI.dispose();
-        updateUI.dispose();
-        observer?.disconnect(); menuButton.removeEventListener('click', fromMenu); menuButton.remove(); entry.removeEventListener('click', launch); entry.remove();
-        window.removeEventListener('click', click); window.removeEventListener('change', change); input.removeEventListener('keydown', keydown);
-        window.remove();
-    } };
+    return { refresh, open, get hidden() { return window.hidden; } };
 }

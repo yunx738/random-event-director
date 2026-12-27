@@ -5,6 +5,9 @@ import { install } from '../index.js';
 import { config } from '../engine.js';
 import { mainPromptText, trimPromptHistory } from '../main-prompt.js';
 import { nativeHeaderReference } from '../headers.js';
+import { nextBatch, indexMessages, acceptBatch, missingIds, finishIndex } from '../story-index.js';
+import { storyMessage } from '../story-worldbook.js';
+import { storyPassages } from '../story-sections.js';
 
 const events = JSON.stringify({ events: Array.from({length:10}, (_,i) => ({ title: '新线索', content: '有人递来一封信。' + i })) });
 function fixture() {
@@ -14,7 +17,11 @@ function fixture() {
     const draft = { value: '/未发送草稿', dispatchEvent() {} };
     let stops = 0, restores = 0, id = 0, hostController = new AbortController();
     const ctx = { chatId: 'A', characterId: 0, characters: [{ avatar: 'a.png', description: '角色资料' }], mainApi: 'openai',
-        chatMetadata: {}, extensionSettings: {}, extensionPrompts: {}, chat: [{ is_user: true, mes: '近期聊天' }],
+        chatMetadata: {}, extensionSettings: {}, extensionPrompts: {}, chat: [
+            { is_user: true, mes: '近期聊天' },
+            { name: '角色', mes: '第一条完整回复', gen_finished: true },
+            { is_user: true, mes: '继续' },
+        ],
         saveSettingsDebounced() {}, saveMetadata() {}, setExtensionPrompt(key, value) { this.extensionPrompts[key] = { value }; },
         ChatCompletionService: { presetToGeneratePayload: async (_p, _o, overrides) => overrides,
             sendRequest: async payload => { requests.push(payload); return { content: events }; } },
@@ -169,10 +176,12 @@ test('无日期的黄昏剧情可连续重投，也可在停止主聊天后重�
         f.s.storyMode = true;
         f.s.useMainPromptContext = false;
         f.s.storyIndex = { version: 3, storyMode:'structured', characterMode:'mixed', materials: [{i:0,c:4,title:'发送前加入的记忆',content:'卡内剧情已定位'}] };
-        f.ctx.eventSource.on('CHAT_COMPLETION_SETTINGS_READY', payload => {
-            // Final prompt processors can replace rows instead of mutating them.
-            payload.messages = payload.messages.map(({ role, content }) => ({ role, content }));
-            payload.messages.push({ role: 'system', content: '发送前加入的记忆' });
+        let sendHooks = 0;
+        f.ctx.eventSource.on('CHAT_COMPLETION_SETTINGS_READY', () => { sendHooks++; });
+        f.ctx.eventSource.on('GENERATE_AFTER_DATA', (payload, dryRun) => {
+            if (!dryRun) return;
+            payload.prompt = payload.prompt.map(({ role, content }) => ({ role, content }));
+            payload.prompt.push({ role: 'system', content: '发送前加入的记忆' });
         });
         assert.equal(await f.d.rollNow(), true);
         const firstId = f.s.storyEpisode.id;
@@ -183,6 +192,7 @@ test('无日期的黄昏剧情可连续重投，也可在停止主聊天后重�
         assert.equal(f.nativeCalls.length, 1);
         assert.equal(f.stats().stops, 1);
         assert.equal(f.forwarded.length, 0);
+        assert.equal(sendHooks, 0);
         assert.ok(f.requests.every(payload => JSON.stringify(payload).includes('卡内剧情已定位')));
     } finally { f.dispose(); }
 });
@@ -374,7 +384,7 @@ test('切换聊天时取消精炼，迟到结果不发导演请求', async () =>
         await initial;
         f.ctx.chatId = 'B';
         f.ctx.chatMetadata = {};
-        f.d.switchChat();
+        await f.ctx.eventSource.emit('CHAT_CHANGED');
         assert.equal(await task, false);
         assert.equal(signals[0].aborted, true);
         resolve('旧聊天摘要');
@@ -463,4 +473,184 @@ test('智能筛选保留合法编号并区分空结果和全无效结果', async
     assert.deepEqual(await analyze(['2', 1, 1, null, 999, true]), [0, 1]);
     assert.deepEqual(await analyze([]), []);
     await assert.rejects(analyze([0, 999, null]), /编号无效/);
+});
+
+const types = {storyMode:'structured', characterMode:'mixed', creativeMode:'plot', writingStyle:'web'};
+test('整部大纲按一个编号取样分类，原文能跨卷回查，已发送的段落单独去重', async () => {
+    const f = fixture();
+    try {
+        const start = '# 总说明\n遵从当前玩家选择。\n# 第一卷 共通规则\n旧都规则。\n# 海岸旧都篇\n旧都在海边。\n';
+        const late = '# 第六卷 共通规则\n雪原规则。\n# 霜林交涉篇\n' + '雪原上两位信使交换密信后离开。'.repeat(100);
+        const book = start + '旧城墙沿海延伸。'.repeat(140000) + '\n' + late;
+        f.s.storyMode = true;
+        f.ctx.characters[0].data = {character_book:{entries:[{comment:'全书大纲',content:book},{comment:'林地',content:'霜林属北境。'}]}};
+        f.ctx.ChatCompletionService.sendRequest = async payload => {
+            f.requests.push(payload);
+            return {content: JSON.stringify({...types,entries:[{i:0,c:4,k:'storyline',r:[1]},{i:1,c:2}]})};
+        };
+        assert.ok(await f.d.story.prepare({manual:true,rebuild:true,indexOnly:true}));
+        assert.equal(f.requests.length,1);
+        const messages = f.requests[0].messages;
+        assert.ok(messages.reduce((n,m)=>n+m.content.length,0) < 20000);
+        const batch = JSON.parse(messages.find(m => m.content.startsWith('{"directory"')).content).batch;
+        assert.deepEqual(batch.map(row=>row[0]),[0,1]);
+        assert.match(batch[0][2],/海岸旧都篇/);
+        assert.match(batch[0][2],/霜林交涉篇/);
+        const index = f.s.storyIndex;
+        assert.equal(index.materials.length,2);
+        assert.equal(index.materials[0].content.length,book.length);
+        assert.equal(index.creativeMode,'plot');
+        assert.deepEqual(f.forwarded,[]);
+        const locate = text => storyMessage(index.materials,index,null,[],'第一卷',text);
+        const msg = locate('现在处于霜林交涉篇');
+        const data = JSON.parse(msg.content);
+        assert.equal(data.current_chapter.卷,6);
+        assert.equal(data.worldbook[0].section,'霜林交涉篇');
+        assert.match(data.worldbook[0].content,/雪原规则/);
+        assert.doesNotMatch(msg.content,/旧都规则|旧城墙/);
+        assert.match(msg.content,/霜林属北境/);
+        const deduped = f.d.story.dedupeMaterials(msg,late,f.s);
+        assert.match(deduped.content,/遵从当前玩家选择/);
+        assert.doesNotMatch(deduped.content,/信使交换密信/);
+        assert.match(locate('现在处于海岸旧都篇').content,/旧都规则/);
+        assert.doesNotMatch(locate('无关地点。').content,/旧城墙|信使交换密信/);
+        assert.match(storyMessage(index.materials,index,null,[],'当前篇目为霜林交涉篇','').content,/雪原规则/);
+        f.setWorld('其他剧情资料。\n' + book);
+        f.ctx.chat[1].mes = '现在处于霜林交涉篇。';
+        const prepared = JSON.stringify(await f.d.poolMessages(f.ctx,f.s,10,new AbortController().signal));
+        assert.ok(prepared.length < 100000);
+        assert.match(prepared,/其他剧情资料/);
+        assert.match(prepared,/信使交换密信/);
+        assert.doesNotMatch(prepared,/旧城墙/);
+    } finally { f.dispose(); }
+});
+
+test('旧断点和补读复用同一批原编号，转义和目录计入请求上限', () => {
+    const entries = Array.from({length:125}, (_,i) => ({i,title:'长目录'.repeat(100),content:'"\\\n'.repeat(4200)}));
+    const job = JSON.parse(JSON.stringify({entries,rows:[{i:0,c:0}],batches:[[0],entries.slice(1,101).map(e=>e.i),entries.slice(101).map(e=>e.i)],done:1}));
+    const headers = [{role:'system',content:'预设'.repeat(8500)}];
+    const read = (ids,last,repair=false) => {
+        const messages = indexMessages(job,ids,last,headers);
+        assert.ok(messages.reduce((n,m)=>n+m.content.length,0) <= 100000);
+        const data = JSON.parse(messages.at(-2).content);
+        assert.deepEqual(data.batch.map(r=>r[0]),ids);
+        acceptBatch(job,ids,{...types,entries:ids.filter(i=>repair || i!==2).map(i=>({i,c:4,k:'storyline'}))},last);
+    };
+    while (job.done < job.batches.length) {
+        const ids = nextBatch(job,headers);
+        read(ids,job.done === job.batches.length-1);
+        job.done++;
+    }
+    assert.deepEqual(missingIds(job),[2]);
+    read([2],false,true);
+    const index = finishIndex(job);
+    assert.equal(index.total,125);
+    assert.equal(new Set(index.materials.map(m=>m.i)).size,125);
+});
+
+test('EJS 预览不执行、不混入互斥分支，真实请求命中仅对当次回复有效', async () => {
+    const f = fixture();
+    try {
+        f.s.storyMode = true;
+        const first = '北门现在只允许商队通行。', second = '南门今天起封闭。';
+        const code = '<%_ if (getvar("路线")) { _%>' + first + '<% } else { %>' + second + '<% } %>';
+        const index = f.s.storyIndex = {version:3,...types,materials:[{i:0,c:0,title:'门禁',content:code}]};
+        const preview = mainPromptText({messages:[{role:'system',content:'总说明\n'+code+'\n其他通用设定'}]},f.s);
+        assert.match(preview,/总说明/);
+        assert.doesNotMatch(preview,/北门|南门|getvar/);
+        assert.deepEqual(storyPassages(index.materials),[]);
+        const locate = async prompt => (await f.d.story.materials(f.ctx,f.s,new AbortController().signal,prompt,null,true)).content;
+        assert.doesNotMatch(await locate(code),/北门|南门/);
+        f.setWorld(first);
+        await f.ctx.generate('normal',{},false);
+        f.ctx.chat.push({name:'角色',mes:'守卫点头。',gen_finished:true});
+        f.d.receive(3,'normal');
+        assert.match(await locate(code),/北门/);
+        assert.doesNotMatch(await locate(code),/南门/);
+        assert.match(await locate(second),/南门/);
+        assert.doesNotMatch(await locate(second),/北门/);
+        f.ctx.chat[3].swipe_id = 1;
+        assert.doesNotMatch(await locate(code),/北门|南门/);
+    } finally { f.dispose(); }
+});
+
+test('独立向量辅助用近期正文找回无同名段落，日期和卷章优先，失效回落且取消不重发', async () => {
+    const f = fixture();
+    try {
+        const s = f.s, ctx = f.ctx;
+        s.storyMode = true;
+        s.storyIndex = {version:3,...types,materials:[
+            {i:0,c:4,k:'storyline',title:'边境',content:'# 鸣鹿山道\n岔路尽头有一处挡风的客舍。\n# 第二章 远征\n远征时发现隐藏的祭坛。'},
+            {i:1,c:1,title:'未来旅人',t:['20880101'],content:'未来旅人的秘密。'},
+            {i:2,c:0,title:'道路',content:'一般道路规则。'},
+        ]};
+        ctx.chat[1].mes='第一章\n当前日期：2026-01-03\n风雪太大了，我们要找一处地方借宿。';
+        const locate = async signal => (await f.d.story.materials(ctx,s,signal,'',null,true)).content;
+        let calls = 0;
+        globalThis.fetch = async (url,init) => {
+            calls++;
+            assert.equal(url,'https://vectors.invalid/v1/embeddings');
+            const {input} = JSON.parse(init.body);
+            return Response.json({data:input.map((text,index)=>({index,embedding:/道路规则/.test(text)?[0,1]:[1,0]}))});
+        };
+        f.d.story.saveVectorConfig({endpoint:'https://vectors.invalid/v1',model:'story-test',apiKey:'only-vector-key'});
+        assert.doesNotMatch(JSON.stringify(ctx.chatMetadata),/only-vector-key|vectors.invalid/);
+        assert.doesNotMatch(await locate(new AbortController().signal),/挡风的客舍/);
+        assert.equal(calls,0);
+        f.d.story.setVectorMode(true);
+        const located = await locate(new AbortController().signal);
+        assert.equal(calls,2);
+        assert.match(located,/挡风的客舍/);
+        assert.doesNotMatch(located,/隐藏的祭坛|未来旅人的秘密/);
+        await locate(new AbortController().signal);
+        assert.equal(calls,3);
+        globalThis.fetch = async () => { throw new Error('private provider error'); };
+        assert.match(await locate(new AbortController().signal),/一般道路规则/);
+        assert.match(s.storyReferenceLabel,/本地定位/);
+        const abort = new AbortController();
+        globalThis.fetch = async () => { abort.abort(); throw abort.signal.reason; };
+        await assert.rejects(locate(abort.signal),{name:'AbortError'});
+        f.d.story.setVectorMode(false);
+        assert.equal(s.storyVectorEnabled,false);
+        assert.equal(s.storyIndex.materials.length,3);
+    } finally { f.dispose(); }
+});
+
+test('无标题按正文短语取回中段，同卷多个地点优先最近点名的场景，分节不带出结局', () => {
+    const locate = (content,recent) => {
+        const index = {version:3,...types,materials:[{i:0,c:4,k:'storyline',title:'行程',content}]};
+        return storyMessage(index.materials,index,null,[],'',recent).content;
+    };
+    const raw = '早先的回忆。'.repeat(7000) + '银铃随着山风发出短促的呜咽。' + '松树。'.repeat(9000) + '终章大结局';
+    const excerpt = locate(raw,'走到山腰，银铃随着山风发出短促的呜咽。');
+    assert.match(excerpt,/银铃随着山风/);
+    assert.doesNotMatch(excerpt,/终章大结局/);
+    const chapters = '# 落日荒原\n牧场里都是牛群，只有这条小路可以通向荣誉神殿。\n# 雪松封路\n使者在山顶等着来人。';
+    assert.match(locate(chapters,'此前来到落日荒原，牧场里都是牛群，只有这条小路可以通向荣誉神殿。\n现在进入雪松封路。'),/使者在山顶/);
+    const nested = locate('# 迷雾古城\n## 入口\n天色朦胧\n## 终局\n真相大白\n# 雪松封路\n使者回国','刚到迷雾古城入口。');
+    assert.match(nested,/天色朦胧/);
+    assert.doesNotMatch(nested,/真相大白/);
+});
+
+test('预览行未渲染的分支不会进入实际副 AI 请求，作用域外资料保留', async () => {
+    const f = fixture();
+    try {
+        f.s.storyMode = true;
+        const prefix = '这是两条路线共用的介绍。'.repeat(5), suffix = '这里是共用的结尾说明。'.repeat(5);
+        const a = prefix+'秘密甲'+suffix, b = prefix+'秘密乙'+suffix;
+        const source = '<% if (flag) { %>'+a+'<% } else { %>'+b+'<% } %>';
+        const index = f.s.storyIndex = {version:3,...types,materials:[{i:0,c:0,title:'路线',content:source}]};
+        f.setWorld('<% const n = getvar("地图") || "未知"; %>公共设定仍然有效。\n'+source);
+        const pool = await f.d.poolMessages(f.ctx,f.s,10,new AbortController().signal);
+        assert.match(JSON.stringify(pool),/公共设定仍然有效/);
+        assert.doesNotMatch(JSON.stringify(pool),/秘密甲|秘密乙|getvar/);
+        const run = { metadata:f.ctx.chatMetadata };
+        f.d.story.observeBranches(run,index,{messages:[{role:'system',content:b}]});
+        f.d.story.confirmBranches(run,f.ctx.chat[1]);
+        const msg = storyMessage(index.materials,index,null,[],'',a,[],undefined,f.d.story.branches(f.ctx,index));
+        assert.match(msg.content,/秘密乙/);
+        assert.doesNotMatch(msg.content,/秘密甲/);
+        const vectorInput = storyPassages([{i:0,title:'资料',content:'# 入口 <%= getvar("场景") %>\n行人从这里进入。'}]);
+        assert.doesNotMatch(vectorInput.map(p=>p.text).join(''),/getvar|<%/);
+    } finally { f.dispose(); }
 });

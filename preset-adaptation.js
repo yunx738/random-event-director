@@ -51,6 +51,18 @@ export function inheritDefaultCopy(ctx, name) {
     if (id && store.copies[id]?.name === name && !store.scopes[scope(ctx)]) bindCopy(ctx, id);
 }
 
+// A successful rename moves only the binding. The saved text and exclusions
+// can be shared with other chats and must keep their original revision.
+export function renamePresetCopy(ctx, from, to) {
+    const store = ctx.extensionSettings?.[COPIES];
+    const id = store?.scopes?.[from];
+    if (!id || !store.copies?.[id] || from === to) return;
+    const old = store.scopes[to];
+    store.scopes[to] = id;
+    delete store.scopes[from];
+    if (old && !Object.values(store.scopes).includes(old)) delete store.copies[old];
+}
+
 export function replaceCopy(ctx, name, entries) {
     if (!name) return bindCopy(ctx, undefined);
     if (!entries?.length) throw new Error('该预设没有可用的已启用文本条目，已保留原选择。');

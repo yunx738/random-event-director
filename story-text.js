@@ -1,9 +1,12 @@
+import { floorMarker } from './floor-markers.js';
+
 // Keep raw samples only for the lifetime of this pool request, never in chat metadata.
 const pending = new WeakMap();
 const name = /^[\p{L}_][\p{L}\p{N}_-]{0,47}$/u;
 const narrative = /^(content|story_scene|now_plot|story|maintext|正文|剧情|parallel_line|locator|scene_time)$/i;
-const reasoning = new Set('think thinking thought reasoning analysis acg_think chain_of_thought 思考 思维链 推理过程'.split(' '));
-const auxiliary = new Set('updatevariable jsonpatch variables stat_data delta_data mvu statusplaceholderimpl status statusbar option options choices advice tool_call tool_calls function_call summary memory_log customfunction worldcustomfunction 状态栏 变量更新'.split(' '));
+const reasoning = new Set('think thinking thought reasoning analysis acg_think chain_of_thought draft story_driver combat_driver combat_cot adversary_cot parallel_line_drive 思考 思维链 推理过程'.split(' '));
+const patches = new Set('update updatevariable jsonpatch json_patch variables stat_data delta_data ta_graph_delta mvu statusplaceholderimpl openingplaceholder selection secure_log lore_search bbs_items bbs_vars customfunction worldcustomfunction 变量更新'.split(' '));
+const auxiliary = new Set([...patches, ...'status statusbar option options choices advice tool_call tool_calls function_call summary memory_log affinity 状态栏'.split(' ')]);
 
 function dropBlocks(text, names, recoverReasoning = false) {
     const tags = /<!--[\s\S]*?(?:-->|$)|<(\/?)([\p{L}_][\p{L}\p{N}_-]*)(?:\s[^<>]*?)?\s*(\/?)>/gu;
@@ -39,8 +42,13 @@ export function stripReasoning(text) {
     return dropBlocks(String(text || ''), reasoning, true);
 }
 
-export function cleanNarrativeText(text) {
-    return dropBlocks(stripReasoning(text), auxiliary)
+// BBS uses both paired timestamps and bare anchors around the actual story.
+// Never treat the text between <bbs_start> and <bbs_end> as a patch.
+export function cleanNarrativeText(text, latest = false) {
+    const story = stripReasoning(text)
+        .replace(/<(bbs_start|bbs_end)\b[^>]*>([^<]*)<\/\1\s*>/gi, latest ? '\n$2\n' : '\n')
+        .replace(/<\/?bbs_(?:start|end)\b[^>]*>/gi, '');
+    return dropBlocks(story, latest ? patches : auxiliary)
         .replace(/^ {0,3}\x60{3,}[ \t]*(?:jsonpatch|updatevariable|mvu)[ \t]*\r?\n[\s\S]*?^ {0,3}\x60{3,}[ \t]*$/gim, '\n').trim();
 }
 
@@ -64,7 +72,7 @@ function normalize(raw) {
     const tags = list => Array.isArray(list) && list.length <= 24
         && list.every(t => typeof t === 'string' && name.test(t)) ? [...new Set(list)] : null;
     const include = tags(raw.include ?? []), exclude = tags(raw.exclude ?? []);
-    if (!include || !exclude || include.some(t => /^(thinking|think|acg_think|analysis|status|UpdateVariable|summary|memory_log|draft|JSONPatch|choices)$/i.test(t))
+    if (!include || !exclude || include.some(t => reasoning.has(t.toLowerCase()) || auxiliary.has(t.toLowerCase()) || /^bbs_(start|end)$/i.test(t))
         || exclude.some(t => narrative.test(t) || include.includes(t))
         || (raw.mode === 'include') !== Boolean(include.length)) return null;
     return { mode: raw.mode, include, exclude, bilingual: raw.bilingual === true };
@@ -103,9 +111,51 @@ function extract(text, rule) {
     return body || null;
 }
 
-export function reading(ctx, s, learn = false, fullLatest = false) {
-    const window = ctx.chat.slice(1).filter(m => m && !(m.is_system && !m.is_user &&
-        (m.extra?.swipeable === false || /^(system|sillytavern(?: system)?)$/i.test(m.name || ''))) && String(m.mes || '').trim())
+// BBS hides both the summarized replies and their preceding user turns.
+// Only rely on that summary if it actually made it into this preview.
+export function bookHistoryEnd(ctx, preview) {
+    if (!preview || !ctx.chat.some(m => m?.is_system && m.extra?.bbs_hidden)) return -1;
+    const history = ctx.extensionPrompts?.baibai_book_memory_history?.value?.trim();
+    try {
+        const injected = globalThis.STBaiBaiBook?.getInjectedHistory?.();
+        if (injected?.relativeText && preview.includes(injected.relativeText)) {
+            return injected.nodes.reduce((end, node) => Math.max(end, node.floorEnd ?? -1), -1);
+        }
+    } catch { /* Older versions may only expose the extension prompt. */ }
+    return history && preview.includes(history)
+        ? ctx.chat.findLastIndex(m => m?.is_system && !m.is_user && m.extra?.bbs_hidden) : -1;
+}
+
+function storyRow(m) {
+    return m && m.extra?.bbs_internal_notice !== 'backlog' && !(m.is_system && !m.is_user &&
+        (m.extra?.swipeable === false || /^(system|sillytavern(?: system)?)$/i.test(m.name || '')));
+}
+
+export function replyReady(ctx, m) {
+    // Imported replies can lack timestamps. Streaming hosts can stamp each chunk.
+    const marker = floorMarker(m);
+    if (marker?.interrupted) return false;
+    if (m.gen_finished === false && !marker?.confirmedFloor) return false;
+    if (m !== ctx.chat.at(-1)) return true;
+    if (m.swipes?.length && m.swipe_id >= m.swipes.length) return false;
+    const stream = ctx.streamingProcessor;
+    return !stream || stream.isFinished || stream.isStopped || !!stream.abortController?.signal.aborted;
+}
+
+export function hasPoolReply(ctx) {
+    for (let i = ctx.chat.length - 1; i > 0; i--) {
+        const m = ctx.chat[i];
+        if (!storyRow(m) || m.is_user) continue;
+        if (!replyReady(ctx, m)) return false;
+        if (hasNarrativeContent(m)) return true;
+    }
+    return false;
+}
+
+export function reading(ctx, s, learn = false, fullLatest = false, historyEnd = -1) {
+    const window = ctx.chat.slice(1).filter((m, i) => storyRow(m) && !floorMarker(m)?.interrupted
+        && !(i + 1 <= historyEnd && m.is_system && m.extra?.bbs_hidden)
+        && String(m.mes || '').trim())
         .slice(s.storyMode ? -16 : -6);
     const rows = window.filter(m => m.is_user || hasNarrativeContent(m));
     const eligible = m => !m.is_user;
@@ -116,14 +166,13 @@ export function reading(ctx, s, learn = false, fullLatest = false) {
     const clean = m => rule && eligible(m) ? extract(cleanedNarrative(m), rule) : null;
     const latest = rows.findLast(eligible);
     const identify = enabled && learn && (!rule || (latest && !clean(latest)));
-    const usable = m => eligible(m) && (m.gen_finished === undefined || m.gen_finished)
-        && !(ctx.streamingProcessor && !ctx.streamingProcessor.isFinished && m === ctx.chat.at(-1));
+    const usable = m => eligible(m) && replyReady(ctx, m);
     const samples = identify ? rows.flatMap((m, i) => usable(m) ? [i] : []).slice(-2) : [];
     // Keep the latest scene header, calendar and status blocks for pool generation.
     const whole = fullLatest ? rows.findLast(m => usable(m) && !m.is_system) : null;
-    const recent = rows.map((m, i) => render(m, m === whole ? stripReasoning(m.mes)
+    const recent = rows.map((m, i) => render(m, m === whole ? cleanNarrativeText(m.mes, true)
         : (!samples.includes(i) && clean(m)) || (m.is_user ? String(m.mes) : cleanedNarrative(m))));
-    return { recent, latestScene:recent[rows.indexOf(whole)], samples, preset, fullLatest, raw: rows.map(m => String(m.mes)),
+    return { recent, latestScene:recent[rows.indexOf(whole)], samples, preset, fullLatest, historyEnd, raw: rows.map(m => String(m.mes)),
         rawRecentChars: window.reduce((sum, m) => sum + String(m.mes).length, 0),
         cleanedRecentChars: rows.reduce((sum, m) => sum + (m.is_user ? String(m.mes) : cleanedNarrative(m)).length, 0),
         extractionMode: samples.length ? 'learning' : rule ? 'smart' : 'local',

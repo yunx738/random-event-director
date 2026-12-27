@@ -1,7 +1,9 @@
-import { chatIdentity } from './chat-identity.js';
+import { chatIdentity, renamedChat } from './chat-identity.js';
 import { plays } from './play-styles.js';
+import { renamePresetCopy } from './preset-adaptation.js';
 
 const preferences = 'random_event_director_file_sources_v1';
+const pendingRenames = 'random_event_director_chat_renames_v1';
 // Only event data belongs here. In particular, never copy the whole chat,
 // API configuration, prompt previews, discussion, or worldbook index.
 const fields = [
@@ -97,16 +99,47 @@ export class EventArchive {
         const s = this.session;
         return s && s.metadata === ctx.chatMetadata && s.owner === chatIdentity(ctx) ? s : null;
     }
+    renamed(ctx, request, result) {
+        const change = renamedChat(ctx, request, result);
+        if (!change || !ctx.extensionSettings) return;
+        const { from, to } = change;
+        // The renamed file might be closed until a later browser session.
+        const pending = ctx.extensionSettings[pendingRenames] ??= {};
+        pending[to] = pending[from] || from;
+        delete pending[from];
+        ctx.saveSettingsDebounced?.();
+    }
     enter(ctx) {
         const owner = chatIdentity(ctx);
         if (!owner) { this.session = null; return; }
         if (this.current(ctx)) return;
         const raw = ctx.chatMetadata[this.key];
+        const pending = ctx.extensionSettings?.[pendingRenames], from = pending?.[owner];
+        const renamed = from && raw?.owner === from;
+        if (renamed) raw.owner = owner;
         const state = raw?.owner === owner ? raw : {};
         const session = this.session = {
             owner, metadata: ctx.chatMetadata, source: 'chat', loading: false,
             initial: state, last: null, notice: '', file: null, overlay: null,
         };
+        if (from) {
+            delete pending[owner];
+            const prefs = ctx.extensionSettings[preferences];
+            if (renamed || (!raw && prefs?.[from])) {
+                renamePresetCopy(ctx, from, owner);
+                if (prefs?.[from]) { prefs[owner] = true; delete prefs[from]; }
+                if (ctx.getRequestHeaders) {
+                    const prior = this.writes.get(from);
+                    this.enqueue(session, async () => {
+                        await prior;
+                        const file = await readArchive(from);
+                        if (file) await upload(ctx, { ...file, owner });
+                    });
+                }
+                if (renamed) this.director.save(ctx, raw);
+            }
+            ctx.saveSettingsDebounced?.();
+        }
         if (ctx.extensionSettings?.[preferences]?.[owner]) void this.select('file', true);
         return session;
     }
@@ -124,7 +157,10 @@ export class EventArchive {
         delete session.initial;
     }
     live(session) {
-        return !this.director.disposed && this.current(this.director.context()) === session;
+        if (this.director.disposed) return false;
+        const ctx = this.director.context();
+        this.director.refreshChatMetadata(ctx);
+        return this.current(ctx) === session;
     }
     report(session, error) {
         this.director.trace('独立事件存档', 'warn', error.message, {}, session.owner, '');
@@ -191,7 +227,7 @@ export class EventArchive {
     restore() {
         const d = this.director, ctx = d.context(), session = this.current(ctx);
         if (!session?.overlay || session.loading || d.busy || d.fill || d.discussion?.chatTask) return;
-        d.save(ctx, session.overlay, true);
+        d.save(ctx, session.overlay, { restore: true });
     }
     // A selected file stays detached until an event changes or recovery is confirmed.
     save(ctx, state, force = false) {
@@ -225,16 +261,18 @@ export class EventArchive {
         const mode = Object.fromEntries(modeFields.map(key => [key, state[key]]));
         const entry = { savedAt, mode, data: JSON.parse(serialized) };
         const owner = session.owner;
-        const previousWrite = this.writes.get(owner);
-        const task = (async () => {
-            await previousWrite;
+        this.enqueue(session, async () => {
             const old = session.file ?? await readArchive(owner);
             const same = old && JSON.stringify(old.current.data) === serialized;
             const file = { version: 1, owner, current: entry, previous: same ? old.previous : old?.current || null };
             await upload(ctx, file);
             session.file = file;
             session.notice = '';
-        })().catch(error => this.report(session, error)).finally(() => {
+        });
+    }
+    enqueue(session, write) {
+        const owner = session.owner;
+        const task = Promise.resolve(this.writes.get(owner)).then(write).catch(error => this.report(session, error)).finally(() => {
             if (this.writes.get(owner) === task) this.writes.delete(owner);
         });
         this.writes.set(owner, task);

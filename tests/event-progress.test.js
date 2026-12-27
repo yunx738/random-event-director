@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Director } from '../engine.js';
+import { Director, KEY } from '../engine.js';
 import { completedStory } from '../story-worldbook.js';
 import { requestPool } from '../api.js';
 import { progressKey, linked, doupoMaterials } from '../doupo.js';
@@ -213,7 +213,8 @@ for (const mode of ['plain', 'major', 'story', 'chain']) test(mode + ' 应用构
     if (mode === 'chain') assert.equal(s.pendingEvent.confirmed, false);
 });
 test('即时模式确认讨论后立即投掷，回复成功后清除', async () => {
-    const { d, s, start, reply } = fixture('plain');
+    const { d, s, ctx, start, reply } = fixture('plain');
+    ctx.chat.push({ mes: '开场白' }, { mes: '门外响起脚步声。', gen_finished: true });
     const disc = new Discussion(d);
     s.diceMode = 'instant';
     const calls = [];
@@ -330,6 +331,33 @@ test('补算通知之前遗漏的楼层，并保留附加标记丢失的有效�
     ctx.chat.pop(); d.invalidate('delete', 5);
     assert.equal(s.storyEpisode.turns, 2);
     assert.deepEqual(s.storyEpisode.floors.map(row => row.id), [1, 3]);
+    d.dispose();
+});
+
+test('删除后重建楼层标识会保存正文，仅同步当前选中的回复版本', () => {
+    const { d, s, ctx, start, reply } = fixture('story','smart');
+    start(); reply();
+    const version = { extra: { [KEY]: { cycleKey: 'another' }, other: 1 } };
+    const restored = { mes: prose, gen_finished: true, swipe_id: 1,
+        swipe_info: [structuredClone(version), { extra: { other: 2 } }] };
+    ctx.chat.push({ is_user: true, mes: '继续' }, restored, { is_user: true, mes: '下一步' });
+    d.receive(3);
+    const key = s.storyEpisode.floors.find(floor => floor.id === 3).key;
+    assert.equal(restored.swipe_info[1].extra[KEY].cycleKey, key);
+    restored.extra = { other: 3 };
+    restored.swipe_info[1].extra[KEY] = { confirmedFloor: true };
+    const snapshots = [];
+    ctx.saveChat = () => snapshots.push(structuredClone(ctx.chat));
+    ctx.chat.pop();
+    d.invalidate('delete', ctx.chat.length, { deletedFromIndex: 4 });
+    assert.equal(snapshots.length, 1);
+    const saved = snapshots[0][3];
+    assert.deepEqual(saved.extra, { other: 3, [KEY]: { cycleKey: key } });
+    assert.deepEqual(saved.swipe_info[1].extra, { other: 2, [KEY]: { cycleKey: key, confirmedFloor: true } });
+    assert.deepEqual(saved.swipe_info[0], version);
+    ctx.chat.pop();
+    d.invalidate('delete', ctx.chat.length);
+    assert.equal(snapshots.length, 1);
     d.dispose();
 });
 

@@ -6,6 +6,7 @@ import { GenerationError } from './generation-errors.js';
 export const bodyFailureMessages = Object.freeze({
     'empty-body': '响应中没有正文。',
     'no-model-content': '已读到响应，但未识别到模型正文。',
+    'tool-calls': '响应中发现工具调用（tool_calls），未识别到模型正文。',
     'api-error': '响应中包含 API 错误。',
     'invalid-json': '调用方读取 JSON 时解析失败。',
     'read-error': '读取响应正文时发生错误。',
@@ -64,6 +65,21 @@ export function errorCategory(error) {
     return '发生未分类的异常，请查看对应阶段';
 }
 export class Diagnostics {
+    get enabled() { return this.recording; }
+    set enabled(value) {
+        this.recording = Boolean(value);
+        if (!this.recording) this.setDeep(false);
+    }
+    setDeep(active) {
+        if (active && this.enabled && !this.helper) {
+            try { this.helper = this.startDeep?.(); }
+            catch { this.record('深度诊断','warn','无法启动脚本追踪，保留日常日志。'); }
+        } else if (!active && this.helper) {
+            const previous = this.helper;
+            this.helper = null;
+            previous.dispose();
+        }
+    }
     constructor(context, { now = () => new Date(), limit = 1000, version = CURRENT_VERSION } = {}) {
         Object.assign(this, { context, now, limit, version });
         this.entries = []; this.scopes = new Map(); this.listeners = new Set(); this.enabled = true; this.sequence = 0; this.runs = 0;

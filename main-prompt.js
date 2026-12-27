@@ -2,18 +2,23 @@ import { cleanedNarrative, cleanNarrativeText } from './story-text.js';
 import { GenerationError } from './generation-errors.js';
 import { manager, previewSources, filterPreview } from './preview-sources.js';
 import { mainPresetFilter } from './preset-filter.js';
+import { visibleStoryText } from './story-sections.js';
 
 
 // Capture text only, without request parameters, credentials, images or tool schemas.
 export function mainPromptText(payload, state, cycleKey = null, ctx = null, capture = null) {
     const source = payload?.messages ?? payload?.prompt;
     const stripPreset = mainPresetFilter(ctx);
+    const timePrompt = ctx?.extensionPrompts?.baibai_book_time_tag?.value;
     const owned = [...new Set([state.cycles[cycleKey]?.injection, state.pendingEvent?.injection,
         ...Object.values(state.cycles).slice(-40).map(c => c.injection)].filter(Boolean))];
     const clean = (value, role) => {
         if (typeof value !== 'string') return '';
-        let text = value;
+        let text = state.storyMode && state.doupoChoice !== 'on' ? visibleStoryText(value) : value;
         for (const injection of owned) text = text.replaceAll(injection, '');
+        // BBS's format instruction is for the main reply, not the director.
+        if ((!role || role === 'system') && typeof timePrompt === 'string' && timePrompt.trim())
+            text = text.replaceAll(timePrompt, '');
         return stripPreset(text.trim(), role);
     };
     let text;
@@ -37,8 +42,23 @@ export function mainPromptText(payload, state, cycleKey = null, ctx = null, capt
 }
 
 const normalized = text => text.trim().replace(/\r\n?/g, '\n').replace(/[^\S\n]+/gu, ' ').replace(/ *\n */g, '\n');
+const storyBody = text => text.replace(/<\/?(?:content|story_scene|now_plot|story|maintext|正文|剧情)(?:\s[^<>]*)?>/giu, '').replace(/\s+/gu, '');
+
+// Prompt-only regexes can remove a few words. Require all remaining characters
+// in order in one reply, so a new paragraph or a mix of replies is not discarded.
+function sameReply(original, preview) {
+    if (original === preview) return true;
+    if (preview.length < 150 || preview.length >= original.length || preview.length < original.length * .98) return false;
+    let j = 0;
+    for (let i = 0; i < original.length && j < preview.length; i++) {
+        if (original[i] === preview[j]) j++;
+    }
+    return j === preview.length;
+}
+
 export function trimPromptHistory(rows, chat, plan, { matchWholeRowsAcrossRoles = false } = {}) {
     const index = new Map();
+    const replies = [];
     const key = (role, text) => role + '\n' + text;
     const extracted = new Map();
     plan.raw.forEach((raw, i) => {
@@ -50,7 +70,9 @@ export function trimPromptHistory(rows, chat, plan, { matchWholeRowsAcrossRoles 
         if (typeof m?.mes !== 'string' || !m.mes.trim()) continue;
         const speaker = typeof m.name === 'string' && !/[\r\n]/.test(m.name) ? m.name.trim() : '';
         const known = extracted.get(m.mes)?.get(speaker || (m.is_user ? '玩家' : '角色'));
-        const texts = new Set([m.mes, ...(m.is_user ? [] : [cleanedNarrative(m), known])].filter(Boolean));
+        const cleaned = !m.is_user && cleanedNarrative(m);
+        if (cleaned) replies.push(storyBody(cleaned));
+        const texts = new Set([m.mes, cleaned, !m.is_user && known].filter(Boolean));
         for (const body of [...texts]) {
             if (speaker) for (const colon of [':', '：']) {
                 texts.add(speaker + colon + ' ' + body.trim());
@@ -73,12 +95,13 @@ export function trimPromptHistory(rows, chat, plan, { matchWholeRowsAcrossRoles 
     let removed = 0;
     const context = [];
     for (const { role, body } of rows) {
-        // Host formatting can change choices and variable blocks around the same reply.
-        // Only discard a full assistant row when its entire cleaned text matches history.
         if (role === 'assistant') {
             const clean = normalized(cleanNarrativeText(body));
             const candidates = clean && index.get(key(role, clean.split('\n', 1)[0]));
-            if (candidates && candidates.some(lines => lines.join('\n') === clean)) {
+            const story = storyBody(clean);
+            if ((candidates && candidates.some(lines => lines.join('\n') === clean))
+                || (story && replies.some(reply => sameReply(reply, story)))
+                || (!clean && !cleanNarrativeText(body, true))) {
                 removed += body.length;
                 continue;
             }
@@ -165,25 +188,11 @@ export class PromptPreview {
             const data = task.data;
             task.started = false;
             if (!data) return '';
-            // Let final message processors contribute on a detached copy. There is
-            // no sendRequest/fetch after this hook, even if it outlives cancellation.
-            const rows = data.prompt ?? data.messages;
-            const ready = ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY;
-            if (Array.isArray(rows) && ready && ctx.eventSource?.emit && !this.director.busy) {
-                try {
-                    const copy = { type: 'normal', messages: structuredClone(rows), dryRun: true };
-                    await ctx.eventSource.emit(ready, copy);
-                    if (this.task !== task || stale()) return '';
-                    const filtered = filterPreview(copy.messages, task.sources);
-                    const text = mainPromptText({ messages: filtered }, state, null, this.context(), value => capture?.({...value, before:copy.messages}));
-                    if (text) return text;
-                } catch {
-                    if (this.task !== task || stale()) return '';
-                    this.director.trace('提示词参考', 'warn', '预览副本处理失败，沿用酒馆已组装的提示词。');
-                }
-            }
-            const filtered = filterPreview(data.messages ?? data.prompt, task.sources);
-            return mainPromptText({ messages: filtered }, state, null, this.context(), value => capture?.({...value, before:data.messages ?? data.prompt}));
+            // Stop at the host's dry-run boundary. Send hooks can write live chat
+            // variables even when given cloned messages and a dryRun flag.
+            const rows = data.messages ?? data.prompt;
+            const filtered = filterPreview(rows, task.sources);
+            return mainPromptText({ messages: filtered }, state, null, this.context(), value => capture?.({...value, before:rows}));
         };
         try {
             const text = await Promise.race([assemble(), stopped]);

@@ -1,3 +1,5 @@
+import { hasPoolReply } from './story-text.js';
+
 // One event job per director. A job belongs to the chat and settings that requested it.
 // Discussion messages are independent; only their event candidates enter this queue.
 export class Preparations {
@@ -32,7 +34,8 @@ export class Preparations {
         if (this.active || d.busy) return;
         while (this.waiting.length) {
             const job = this.waiting.shift();
-            if (d.disposed || job.metadata !== d.context()?.chatMetadata || job.epoch !== d.epoch) {
+            if (d.disposed || job.metadata !== d.context()?.chatMetadata || job.epoch !== d.epoch
+                || (job.key !== 'index' && !hasPoolReply(d.context()))) {
                 job.resolve(false); continue;
             }
             this.active = job;

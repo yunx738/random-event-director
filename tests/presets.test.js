@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Director, KEY, hiddenPrompt, poolPrompt } from '../engine.js';
-import { PresetLibrary, DEFAULT_PRESET, BUILTIN_PRESETS, PLOT_PRESET, LIBRARY_KEY, normalizePreset, renderTemplate } from '../presets.js';
+import { PresetLibrary, DEFAULT_PRESET, MEDIUM_PRESET, BUILTIN_PRESETS, PLOT_PRESET, LIBRARY_KEY, normalizePreset, renderTemplate } from '../presets.js';
 import { requestPool, completionPresets } from '../api.js';
+import { nativeHeaderReference } from '../headers.js';
 
 const custom = (name = '旅馆日常') => ({ ...DEFAULT_PRESET, id: 'custom', name,
     generatorPrompt: '为 {{char}} 与 {{user}} 的日常生成 {{count}} 个轻松事件。',
@@ -12,12 +13,14 @@ function library() {
     const lib = new PresetLibrary({ storage: () => storage, persist: () => saves++, makeId: () => `preset-${++id}` });
     return { lib, storage, get saves() { return saves; } };
 }
-function engine() {
+function engine(chatMetadata = {}) {
     let id = 0, prompt = '', requests = 0, resolve;
-    let ctx = { characterId: 0, characters: [{ avatar: 'hotel.png' }], chatId: 'A', chatMetadata: {},
+    let ctx = { characterId: 0, characters: [{ avatar: 'hotel.png' }], chatId: 'A', chatMetadata, extensionSettings: {},
+        getPresetManager: () => ({ getCompletionPresetByName: () => ({ prompts: [{ role: 'system', content: '旅馆设定' }] }) }),
         name1: '玩家', name2: '旅馆老板', chat: [{ is_user: true, mes: '我们在旅馆聊天。' }] };
     const d = new Director({ context: () => ctx, request: async () => { requests++; return new Promise(r => { resolve = r; }); },
         inject: text => { prompt = text; }, persist: () => {}, changed: () => {}, log: () => {}, makeId: () => `anchor-${++id}`, rng: () => 0, defer: () => {} });
+    d.applyHeader(nativeHeaderReference('日常'));
     const s = d.state(); s.enabled = true; s.triggerProbability = 100;
     const add = () => s.eventPool.push({ id: `event-${++id}`, title: '敲门', content: '门外传来三声敲门声。', type: 'daily', weight: 10, status: 'available' });
     return { d, s, add, get prompt() { return prompt; }, get ctx() { return ctx; }, set ctx(value) { ctx = value; },
@@ -25,7 +28,9 @@ function engine() {
 }
 
 test('旧聊天迁移到默认预设，默认提示词保持原来的事件行为', () => {
-    const f = engine(); assert.equal(f.s.directorPreset.id, DEFAULT_PRESET.id);
+    const f = engine({ [KEY]: { version: 1, owner: 'character:hotel.png/A', eventPool: [{ id: 'legacy' }] } });
+    assert.equal(f.s.directorPreset.id, MEDIUM_PRESET.id);
+    assert.deepEqual(f.s.eventPool, []);
     assert.match(poolPrompt(f.ctx, f.s, 6).at(-2).content, /生成 6 个/);
     assert.match(hiddenPrompt({ content: '有人敲门。' }), /private scene direction/);
 });
@@ -64,7 +69,7 @@ test('应用预设清空旧可用池、聊天隔离、刷新保留独立快照',
     assert.equal(f.s.eventPool.length, 0); assert.equal(f.s.directorPreset.name, '旅馆日常');
     f.ctx = JSON.parse(JSON.stringify(f.ctx)); assert.equal(f.d.state().directorPreset.name, '旅馆日常');
     f.ctx = { ...f.ctx, chatId: 'B', chatMetadata: {}, chat: [] }; f.d.switchChat();
-    assert.equal(f.d.state().directorPreset.id, DEFAULT_PRESET.id);
+    assert.equal(f.d.state().directorPreset.id, MEDIUM_PRESET.id);
 });
 test('剧情预设应用后用于实际事件请求，并能继续替换为自定义预设', () => {
     const f = engine(); f.s.enabled = false; f.d.applyPreset(PLOT_PRESET);
@@ -89,8 +94,14 @@ test('手动 pending 保留选择时的注入模板，切换预设后下一轮�
     assert.equal(f.s.cycles[f.s.pendingEvent.cycleKey].injection, prepared);
 });
 test('预设切换取消旧副请求并丢弃迟到结果；主生成期间应用被拒绝', async () => {
-    const f = engine(); const fill = f.d.refill(); await new Promise(resolve => setImmediate(resolve));
-    f.s.enabled = false; f.d.applyPreset(custom()); f.finishFill();
+    const f = engine();
+    f.ctx.chat.push({ is_user: false, mes: '老板推开了前台的门。', gen_finished: 'done' });
+    const fill = f.d.refill(); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.requests, 1);
+    const signal = f.d.fill.controller.signal;
+    f.s.enabled = false; f.d.applyPreset(custom());
+    assert.equal(signal.aborted, true);
+    f.finishFill();
     assert.equal(await fill, false); assert.equal(f.s.eventPool.length, 0);
     f.d.start('normal'); assert.throws(() => f.d.applyPreset(DEFAULT_PRESET));
 });
@@ -98,14 +109,23 @@ test('旧导演参数预设名称不再控制请求，预设列表仍兼容数�
     const preset = { temperature: 0.3, top_p: 0.8 }, calls = [];
     const ctx = { mainApi: 'openai', getPresetManager: () => ({ getPresetList: () => ({ preset_names: { '日常参数': 0 } }),
         getCompletionPresetByName: name => name === '日常参数' ? preset : undefined }), ChatCompletionService: {
-        presetToGeneratePayload: async (p, _o, override) => { calls.push([p, override]); p.temperature = 0.4; return { ...p, ...override }; },
+        presetToGeneratePayload: () => assert.fail('旧参数预设不应进入主连接转换器'),
         sendRequest: async payload => { calls.push(payload); return { content: 'JSON' }; } } };
     assert.deepEqual(completionPresets(ctx), ['日常参数']);
     assert.deepEqual(completionPresets({ mainApi: 'openai', getPresetManager: () => ({ getPresetList: () => ({ preset_names: ['B', 'A'] }) }) }), ['A', 'B']);
-    await requestPool(ctx, [], { useCurrentModel: true, directorPreset: { completionPresetName: '日常参数' } }, new AbortController().signal);
-    assert.equal(calls[0][1].temperature, 0.8); assert.equal(calls[1].stream, false); assert.equal(preset.temperature, 0.3);
-    await requestPool(ctx, [], { useCurrentModel: true, directorPreset: { completionPresetName: 'missing' } }, new AbortController().signal);
-    assert.equal(calls[3].temperature, 0.8);
+    const connection = { endpoint: 'https://test.invalid/v1', model: '副模型' };
+    for (const name of ['日常参数', 'missing']) {
+        const settings = { headerPreset: nativeHeaderReference('日常'), directorPreset: { completionPresetName: name } };
+        assert.equal(await requestPool(ctx, [], settings, new AbortController().signal, connection), 'JSON');
+    }
+    assert.equal(calls.length, 2);
+    for (const payload of calls) {
+        assert.equal(payload.temperature, 0.8);
+        assert.equal(payload.top_p, undefined);
+        assert.equal(payload.stream, true);
+        assert.equal(payload.model, connection.model);
+    }
+    assert.deepEqual(preset, { temperature: 0.3, top_p: 0.8 });
 });
 test('删除全局预设不影响当前聊天快照，修改库不自动修改其他聊天', () => {
     const f = library(), saved = f.lib.save(custom()), e = engine(); e.s.enabled = false; e.d.applyPreset(saved);

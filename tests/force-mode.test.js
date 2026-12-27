@@ -35,15 +35,23 @@ test('旧配置迁移为强制，已迁移配置保留手动选择，隐藏骰�
     assert.equal(config({ hideDice: true }).hideDice, true);
 });
 
-test('强制：每种生成类型和未知请求都含相同事件，无重复副本，不消耗事件', async () => {
+test('强制：只补当前主回合和已知重试，不碰非本轮或站外请求', async () => {
     const sent = [], f = fixture({ fetch: async (_input, init) => { sent.push(JSON.parse(init.body)); return new Response('{}'); } });
     try {
-        await f.d.rollNow(); f.start(); const event = f.s.pendingEvent.event;
+        await f.d.rollNow();
+        await f.send('normal');
+        f.start(); const event = f.s.pendingEvent.event;
         for (const type of ['normal', 'quiet', 'regenerate', 'swipe', 'continue', 'impersonate', undefined, 'custom']) await (await f.send(type)).json();
-        assert.equal(sent.length, 8);
-        for (const payload of sent) {
-            assert.equal(payload.messages.filter(m => m.content.includes(event.content)).length, 1);
-            assert.equal(payload.messages[0].role, 'system');
+        for (const url of ['https://other.invalid/v1/chat/completions','https://other.invalid/api/backends/chat-completions/generate']) {
+            const raw = await f.host.fetch(url,{method:'POST',body:JSON.stringify({type:'normal',messages:[{role:'user',content:'正文输入'}]})});
+            assert.equal(Object.hasOwn(raw,'json'),false);
+        }
+        assert.equal(sent.length,11);
+        for (const [i,payload] of sent.entries()) {
+            // Hosts with neither final hook may omit the ordinary turn type.
+            const active = i === 1 || i === 7;
+            assert.equal(payload.messages.filter(m => m.content.includes(event.content)).length, Number(active));
+            assert.equal(payload.messages[0].role, active ? 'system' : 'user');
             assert.equal(payload.messages.at(-1).content, '正文输入');
         }
         assert.equal(f.s.pendingEvent.event, event); assert.equal(f.s.recentEvent, null);
@@ -65,6 +73,42 @@ test('强制：通知早于响应头和完整正文时不消费，完成后只�
     } finally { f.dispose(); }
 });
 
+test('只读 fetch 不阻断装卸，后来安装的包装器不会被初月卸载覆盖', async () => {
+    const fetch = async () => Response.json({});
+    const logs = [];
+    for (const host of [Object.freeze({fetch}),{fetch}]) {
+        const trace = installRequestTrace({context:()=>({}),getEvent:()=>null,host,record:(...row)=>logs.push(row)});
+        if (Object.isFrozen(host)) assert.equal(host.fetch,fetch);
+        else {
+            const inner = host.fetch, outer = (...args)=>inner(...args);
+            host.fetch=outer;
+            trace.dispose();
+            assert.equal(host.fetch,outer);
+            assert.deepEqual(await (await host.fetch('/api/backends/chat-completions/generate',{method:'POST'})).json(),{});
+        }
+        trace.dispose();
+    }
+    assert.equal(logs.filter(row=>row[0]==='传输层诊断').length,1);
+});
+
+test('改名监听识别同源 Request 的副本，只跟进成功的本机改名，不消费宿主响应', async () => {
+    const host={location:new URL('https://host.invalid/'), fetch:async input => {
+        const body=await input.json();
+        return Response.json({ok:body.success,sanitizedFileName:'B'});
+    }};
+    const seen=[];
+    const trace=installRequestTrace({host,context:()=>({}),getEvent:()=>null,record(){},
+        onChatRename:(request,result)=>seen.push([request.original_file,result.sanitizedFileName])});
+    try {
+        for (const [site, success] of [['host',true],['host',false],['other',true]]) {
+            const input=new Request('https://'+site+'.invalid/api/chats/rename?x=1',
+                {method:'POST',body:JSON.stringify({original_file:'A.jsonl',success})});
+            assert.equal((await (await host.fetch(input)).json()).ok,success);
+        }
+        assert.deepEqual(seen,[['A.jsonl','B']]);
+    } finally { trace.dispose(); }
+});
+
 test('强制：网络失败保留事件，重试新请求成功后才消费', async () => {
     let attempt = 0; const f = fixture({ fetch: async () => { if (++attempt === 1) throw new Error('网络错误'); return new Response('{"choices":[{"message":{"content":"正文"}}]}'); } });
     try {
@@ -77,7 +121,7 @@ test('强制：网络失败保留事件，重试新请求成功后才消费', as
     } finally { f.dispose(); }
 });
 
-test('强制：后台仍注入，跳过初月自己的副 AI，但其成功不能消费正文事件', async () => {
+test('强制：后台和初月自己的副 AI 均不能确认正文成功', async () => {
     const f = fixture();
     try {
         f.start(); const signal = new AbortController().signal; f.trace.markSecondary(signal);
@@ -145,23 +189,97 @@ test('楼层通知：拦截前手动事件与拦截后事件均保留，不被�
     } finally { f.dispose(); }
 });
 
-test('池生命周期：库存充足也按 3–5 回合整池更新，待用事件保留，失败暂停仍有效', async () => {
+test('池生命周期：新正文后整池更新，已有待用事件时只手动更新，失败暂停仍有效', async () => {
     let batch = 0, id = 0;
-    const ctx = { chatId: 'A', chatMetadata: {}, extensionSettings: {}, chat: [{ is_user: true, mes: '场景' }], characterId: 0 };
+    const ctx = { chatId: 'A', chatMetadata: {}, extensionSettings: {}, chat: [{ is_user: true, mes: '场景' },
+        { is_user: false, mes: '天色刚暗下来。', gen_finished: 'done' }], characterId: 0 };
     const d = new Director({ context: () => ctx, inject() {}, persist() {}, changed() {}, defer() {}, log() {}, makeId: () => String(++id), rng: max => max - 1,
         request: async () => JSON.stringify({ events: Array.from({ length: 6 }, (_, i) => ({ title: '标题', content: `${++batch}-${i}` })) }) });
     ctx.getPresetManager = () => ({ getCompletionPresetByName: () => ({ prompts: [{ identifier: 'p', content: 'style', role: 'system' }] }) });
     const s = d.state(); s.enabled = true; s.headerPreset = nativeHeaderReference('demo');
+    s.triggerProbability = 100; s.targetCount = 6;
     try {
-        assert.equal(await d.refill(), true); assert.equal(s.poolRefreshTurns, 5);
-        await d.rollNow(); const pending = s.pendingEvent, original = s.eventPool[0];
-        for (let i = 0; i < 4; i++) ctx.chat.push({ is_user: false, mes: '一轮', gen_finished: 'done' });
+        assert.equal(await d.refill(), true); assert.equal(s.eventPoolGenerationTurn, 1);
+        const first = s.eventPool[0];
+        assert.equal(await d.refill(), false); assert.equal(s.eventPool[0], first);
+        ctx.chat.push({ is_user: false, mes: '远处传来脚步声。', gen_finished: 'done' });
+        s.refillStopped = true;
+        assert.equal(await d.refill(), false); assert.equal(s.eventPool[0], first);
+        s.refillStopped = false;
+        assert.equal(await d.refill(), true); assert.equal(s.eventPoolGenerationTurn, 2);
+        assert.equal(s.eventPool.length, 6); assert.ok(!s.eventPool.includes(first));
+        assert.equal(await d.rollNow(), true); const pending = s.pendingEvent, original = s.eventPool[0];
+        assert.ok(pending);
+        for (let i = 0; i < 5; i++) ctx.chat.push({ is_user: false, mes: '一轮', gen_finished: 'done' });
         assert.equal(await d.refill(), false); assert.equal(s.eventPool[0], original);
-        ctx.chat.push({ is_user: false, mes: '第五轮', gen_finished: 'done' }); assert.equal(await d.refill(), true);
+        assert.equal(await d.refill(true), true); assert.equal(s.eventPoolGenerationTurn, 7);
         assert.equal(s.eventPool.length, 6); assert.ok(!s.eventPool.includes(original)); assert.equal(s.pendingEvent, pending);
         s.refillStopped = true; ctx.chat.push(...Array.from({ length: 10 }, () => ({ mes: '一轮', gen_finished: 'done' })));
         assert.equal(await d.refill(), false); assert.equal(s.pendingEvent, pending);
     } finally { d.dispose(); }
+});
+
+function helperFixture(helper) {
+    let now = 0, poll;
+    const entries = [], ctx = { eventTypes: {}, chatMetadata: {} };
+    const host = { TavernHelper: helper, setInterval(fn) { poll = fn; } };
+    const trace = installTavernHelperTrace({ host, context: () => ctx, now: () => now,
+        record(stage, status, message, details) { entries.push({ stage, status, message, details }); } });
+    return { host, entries, dispose: trace.dispose, tick(ms) { now += ms; poll(); },
+        queries: () => entries.filter(row => row.stage === '酒馆助手脚本查询') };
+}
+
+test('诊断：未安装酒馆助手仅提示一次，不列为异常', () => {
+    const f = helperFixture();
+    try {
+        f.tick(10000); f.tick(10000);
+        assert.equal(f.queries().length, 1);
+        const [row] = f.queries();
+        assert.equal(row.status, 'info');
+        assert.match(row.message, /可选/); assert.match(row.message, /自动接入/); assert.match(row.message, /不影响生成/);
+        assert.deepEqual(row.details, { helperAvailable: false, scriptListAvailable: false, scriptCount: 0 });
+    } finally { f.dispose(); }
+});
+
+test('诊断：助手晚加载时自动查询三个范围并接入调用追踪', () => {
+    const f = helperFixture(), scopes = [];
+    const generate = () => 'same';
+    try {
+        f.host.TavernHelper = { generate, getScriptTrees({ type }) {
+            scopes.push(type);
+            return type === 'character' ? [{ type: 'script', id: 'a', name: '测试脚本', enabled: true }] : [];
+        } };
+        f.tick(2000);
+        assert.deepEqual(scopes, ['global', 'preset', 'character']);
+        assert.deepEqual(f.queries().map(row => row.status), ['info', 'info']);
+        assert.deepEqual(f.queries()[1].details, { helperAvailable: true, scriptListAvailable: true, scriptCount: 1 });
+        assert.equal(f.host.TavernHelper.generate(), 'same');
+        assert.ok(f.entries.some(row => row.stage === '酒馆助手脚本调用' && row.details.helperMethod === 'generate'));
+    } finally { f.dispose(); }
+    assert.equal(f.host.TavernHelper.generate, generate);
+});
+
+test('诊断：助手脚本查询全部或部分失败均不误报完整可用，恢复后更新状态', () => {
+    const failed = new Set(['global', 'preset', 'character']);
+    const f = helperFixture({ getScriptTrees({ type }) {
+        if (failed.has(type)) throw new Error('private script error');
+        return type === 'global' ? [{ type: 'script', id: 'a', name: '测试脚本', enabled: true }] : [];
+    } });
+    try {
+        const [allFailed] = f.queries();
+        assert.equal(allFailed.status, 'warn'); assert.match(allFailed.message, /查询失败/);
+        assert.deepEqual(allFailed.details, { helperAvailable: true, scriptListAvailable: false, scriptCount: 0 });
+        f.tick(10000); assert.equal(f.queries().length, 1);
+        failed.delete('global'); f.tick(10000);
+        const partial = f.queries().at(-1);
+        assert.equal(partial.status, 'warn'); assert.match(partial.message, /部分/);
+        assert.deepEqual(partial.details, { helperAvailable: true, scriptListAvailable: false, scriptCount: 1 });
+        failed.clear(); f.tick(10000);
+        assert.equal(f.queries().length, 3);
+        const restored = f.queries().at(-1);
+        assert.equal(restored.status, 'info'); assert.equal(restored.details.scriptListAvailable, true);
+        assert.ok(!JSON.stringify(f.entries).includes('private script error'));
+    } finally { f.dispose(); }
 });
 
 test('诊断：无关助手事件不刷日志，生成接口保留调用链', () => {

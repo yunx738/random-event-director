@@ -1,4 +1,4 @@
-import { stripReasoning, hasNarrativeContent } from './story-text.js';
+import { stripReasoning, hasNarrativeContent, replyReady } from './story-text.js';
 
 // Story calendar values only: UTC is used for arithmetic, never the computer clock.
 export function storyTime(value, endOfDay = false) {
@@ -17,8 +17,14 @@ export function storyTime(value, endOfDay = false) {
     return { timestamp, text: h === undefined ? date : `${date} ${pad(hour)}:${pad(min)}` };
 }
 export function extractStoryTime(text) {
-    const clean = stripReasoning(String(text || '')).replace(/<[^>]*>/g, ' ').replace(/&nbsp;|&#160;/g, ' ').replace(/\*\*/g, '');
+    const scene = stripReasoning(text).replace(/<(bbs_items|bbs_vars)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+        .replace(/&nbsp;|&#160;/g, ' ').replace(/\*\*/g, '');
     const date = /^(\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}日?(?:\s*(?:\([^)]{1,12}\)|（[^）]{1,12}）))?(?:[T \t]+\d{1,2}[:：时]\d{1,2}分?)?(?::\d{2})?)/;
+    // A BBS scene can cross midnight. Its closing time supersedes the opener.
+    const end = [...scene.matchAll(/<bbs_end\b[^>]*>([^<]*)<\/bbs_end\s*>/gi)].at(-1)?.[1];
+    const closing = end && storyTime(end.trim().match(date)?.[1]);
+    if (closing) return closing;
+    const clean = scene.replace(/<[^>]*>/g, ' ');
     const labels = /(?:当前(?:日期|时间)|故事时间|世界时间|日期时间|日期|时间|datetime|date|time)[\s"'【】\[\]：:=|]*/gi;
     let found = null;
     for (const label of clean.matchAll(labels)) {
@@ -33,10 +39,10 @@ export function extractStoryTime(text) {
 }
 export function currentStoryTime(ctx) {
     let inspected = 0;
-    for (let i = (ctx.chat?.length || 0) - 1; i >= 0 && inspected < 3; i--) {
+    for (let i = (ctx.chat?.length || 0) - 1; i > 0 && inspected < 3; i--) {
         const message = ctx.chat[i];
-        if (message?.is_user || message?.is_system || !String(message?.mes || '').trim()) continue;
-        if (i !== 0 && !message.gen_finished && !message.extra?.random_event_director_v1?.confirmedFloor) continue;
+        if (message?.is_user || message?.is_system || message?.extra?.bbs_internal_notice === 'backlog' || !String(message?.mes || '').trim()) continue;
+        if (!replyReady(ctx, message)) continue;
         const time = extractStoryTime(message.mes);
         if (time) return { ...time, floor: i };
         if (hasNarrativeContent(message)) inspected++;

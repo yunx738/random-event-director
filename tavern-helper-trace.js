@@ -1,5 +1,6 @@
 // Observe helper metadata and API calls only. Never export script code, variables or call arguments.
 import { callerEvidence } from './request-trace.js';
+import { requestGenerationType } from './request-isolation.js';
 const METHODS = ['generate', 'generateRaw', 'stopGenerationById', 'stopAllGeneration',
     'triggerSlash', 'triggerSlashWithResult', 'eventEmit', 'eventEmitAndWait'];
 const SCOPES = ['global', 'preset', 'character'];
@@ -100,11 +101,14 @@ export function installTavernHelperTrace({ host = globalThis, doc = host.documen
         try {
             const helper = host.TavernHelper, rows = [];
             lastQueryAt = now(); lastHelper = helper; lastTreeAPI = helper?.getScriptTrees;
+            const hasTreeAPI = typeof lastTreeAPI === 'function';
+            let scopesRead = 0;
             metadata.clear();
-            if (typeof helper?.getScriptTrees === 'function') {
+            if (hasTreeAPI) {
                 for (const scope of SCOPES) {
                     let trees; try { trees = helper.getScriptTrees({ type: scope }); } catch { continue; }
                     if (!Array.isArray(trees)) continue;
+                    scopesRead++;
                     const visit = (tree, parentEnabled = true) => {
                         if (!tree || rows.length >= 100) return;
                         const enabled = parentEnabled && tree.enabled === true;
@@ -121,13 +125,18 @@ export function installTavernHelperTrace({ host = globalThis, doc = host.documen
             const activeIds = new Set([...frames.values()].map(x => x.scriptId));
             for (const row of rows) row.scriptWindowPresent = activeIds.has(row.scriptId);
             for (const item of frames.values()) if (!metadata.has(item.scriptId)) rows.push({ ...item, scriptWindowPresent: true });
-            const key = JSON.stringify({ helperAvailable: Boolean(helper), scriptListAvailable: typeof helper?.getScriptTrees === 'function', rows });
+            const key = JSON.stringify({ helperAvailable: Boolean(helper), hasTreeAPI, scopesRead, rows });
             const ownerMetadata = chatMetadata();
             if (force || key !== inventoryKey || ownerMetadata !== lastMetadata) {
                 inventoryKey = key; lastMetadata = ownerMetadata;
-                log('酒馆助手脚本查询', helper ? 'info' : 'warn', helper ? '查询全局、预设和当前角色卡脚本；启用或窗口存在不代表它发起了当前请求。'
-                    : '当前没有发现酒馆助手；加载后会自动接入并查询。',
-                    { helperAvailable: Boolean(helper), scriptListAvailable: typeof helper?.getScriptTrees === 'function', scriptCount: rows.length });
+                const scriptListAvailable = scopesRead === SCOPES.length;
+                let message = '已查询全局、预设和当前角色卡脚本。启用或窗口存在不代表它发起了当前请求。';
+                if (!helper) message = '当前未检测到酒馆助手。它是可选扩展，不影响生成。稍后加载时初月会自动接入。';
+                else if (!hasTreeAPI) message = '当前酒馆助手未提供脚本列表接口，仅记录检测到的脚本窗口，不影响生成。';
+                else if (!scopesRead) message = '酒馆助手脚本列表查询失败，仅记录检测到的脚本窗口，不影响生成。';
+                else if (!scriptListAvailable) message = '酒馆助手部分脚本列表查询失败，记录可能不完整，不影响生成。';
+                log('酒馆助手脚本查询', hasTreeAPI && !scriptListAvailable ? 'warn' : 'info', message,
+                    { helperAvailable: Boolean(helper), scriptListAvailable, scriptCount: rows.length });
                 for (const row of rows.slice(0, 100)) log('酒馆助手脚本状态', 'info', '只记录脚本名字、标识和状态，不记录或执行脚本内容。', row);
             }
         } catch { log('酒馆助手脚本查询', 'warn', '助手查询接口暂不可用；继续普通请求诊断，不影响生成。'); }
@@ -175,7 +184,32 @@ export function installTavernHelperTrace({ host = globalThis, doc = host.documen
     } catch { /* Diagnostic only. */ } }, 2000);
     timer?.unref?.();
     query();
+    // Use normal subscriptions instead of replacing the host's dispatcher.
+    const bus = context?.()?.eventSource;
+    const subscriptions = [];
+    let notification = 0;
+    const watched = new Map(['GENERATION_STARTED','GENERATION_ENDED','GENERATION_STOPPED','MESSAGE_RECEIVED',
+        'MESSAGE_EDITED','MESSAGE_DELETED','MESSAGE_SWIPED','MESSAGE_SWIPE_DELETED']
+        .filter(key => eventTypes[key]).map(key => [eventTypes[key],key]));
+    const names = new Set([...watched.keys(), ...refreshEvents, 'js_generation_requested','js_generation_started','js_generation_ended']);
+    if (bus?.on && bus.removeListener) for (const name of names) {
+        const handler = (...args) => {
+            if (disposed) return;
+            try {
+                const helper = onEvent(name,args);
+                if (!watched.has(name)) return;
+                const preview = name === eventTypes.GENERATION_STARTED && args[2] === true;
+                const type = args.find(value => typeof value === 'string');
+                log(preview ? '提示词预览通知' : '生成通知来源', 'info', preview ? '酒馆正在预览提示词，不计为主回合。'
+                    : '记录酒馆通知，调用链仅为来源线索。', {notificationNumber:++notification,
+                        notificationType:watched.get(name), generationType:requestGenerationType({type:type || null}) || 'unknown',
+                        ...callerEvidence(new Error().stack), ...helper});
+            } catch { /* Never interrupt host events for diagnostic metadata. */ }
+        };
+        try { bus.on(name,handler); subscriptions.push([name,handler]); } catch { /* Optional host events. */ }
+    }
     return { query, evidence, onEvent, dispose() {
+        for (const [name,fn] of subscriptions) try { bus.removeListener(name,fn); } catch { /* Host already closed. */ }
         disposed = true; observer?.disconnect(); host.clearInterval?.(timer); doc?.removeEventListener?.('load', load, true);
         for (const h of hooks.slice().reverse()) { try { if (h.target[h.method] === h.wrapper) h.target[h.method] = h.original; } catch { /* Removed frame. */ } }
         hooks.length = 0; calls.clear(); frames.clear(); metadata.clear(); generations.clear();

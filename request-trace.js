@@ -1,5 +1,5 @@
 import { placeEventInMessages } from './outgoing-injection.js';
-import { stripOwnedInjection, requestGenerationType, noteStatus } from './request-isolation.js';
+import { stripOwnedInjection, requestGenerationType, noteStatus, secondaryResponse, secondarySignal, hasActiveSecondary, ownsTransport, TOOL_KEYS, hasToolCall } from './request-isolation.js';
 import { inspectPrompt, bodyFailureMessages } from './diagnostics.js';
 
 const ownFolder = new URL('.', import.meta.url).pathname.split('/').filter(Boolean).at(-1);
@@ -41,11 +41,15 @@ export function forcePayload(payload, injection) {
     return false;
 }
 
-function endpointType(url) {
-    let pathname; try { pathname = new URL(String(url), 'http://localhost').pathname; } catch { return null; }
-    if (/\/api\/backends\/chat-completions\/generate\/?$/.test(pathname)) return 'chat-backend';
-    if (/\/api\/backends\/(?:text-completions|kobold|koboldhorde|novel)\/generate\/?$/.test(pathname)) return 'text-backend';
+function endpointType(url, location) {
+    let parsed;
+    try { parsed = new URL(String(url), location?.href || 'http://localhost'); } catch { return null; }
+    const {pathname} = parsed;
     if (/\/chat\/completions\/?$/.test(pathname)) return 'chat-api';
+    const sameOrigin = parsed.origin === (location?.origin || 'http://localhost');
+    if (sameOrigin && /\/api\/chats\/rename\/?$/.test(pathname)) return 'chat-rename';
+    if (/\/api\/backends\/chat-completions\/generate\/?$/.test(pathname)) return sameOrigin ? 'chat-backend' : 'external';
+    if (/\/api\/backends\/(?:text-completions|kobold|koboldhorde|novel)\/generate\/?$/.test(pathname)) return sameOrigin ? 'text-backend' : null;
     return null;
 }
 function safeModel(value) {
@@ -54,26 +58,38 @@ function safeModel(value) {
 }
 
 // Observe the body's existing consumer. No clone, parallel reader, or unbounded SSE buffer.
-export function observeResponse(response, finished) {
-    let unknown = false, recognized = false, ended = false, content = false;
+export function observeResponse(response, finished, secondary) {
+    let unknown = false, recognized = false, ended = false, content = false, toolCall = false;
     let failed = !response.ok, received = false, tail = '', structuredRead = 0;
+    // Only a director stream can need a complete JSON response in place of SSE.
+    let format = secondary?.onDocument ? 'detect' : 'events';
     const decoder = new TextDecoder();
     const finish = (ok, reason) => {
         if (ended || (ok && structuredRead)) return;
-        if (ok && tail.trim()) {
+        if (ok && format === 'json') {
+            try { whole(JSON.parse(tail + decoder.decode())); }
+            catch { reason = 'invalid-json'; }
+        } else if (ok && tail.trim()) {
             const line = tail.trim().replace(/^data:\s*/, '');
             if (line !== '[DONE]') {
                 try { data(JSON.parse(line)); } catch { /* A partial frame is not a successful reply. */ }
             }
         }
+        tail = '';
         ended = true;
         const complete = ok && content && !failed;
-        finished(complete, complete ? undefined : reason || (failed ? 'api-error' : unknown && !recognized ? 'unrecognized-body' : received ? 'no-model-content' : 'empty-body'));
+        finished(complete, complete ? undefined : reason || (failed ? 'api-error' : toolCall ? 'tool-calls'
+            : unknown && !recognized ? 'unrecognized-body' : received ? 'no-model-content' : 'empty-body'));
     };
     const readFailed = error => finish(false, error?.name === 'AbortError' ? 'cancelled'
         : error?.name === 'SyntaxError' ? 'invalid-json' : 'read-error');
     const data = value => {
         received = true;
+        // The host may return only extracted text. Never log tool arguments.
+        if (!toolCall && hasToolCall(value)) {
+            toolCall = true;
+            if (secondary) secondary.toolCall = true;
+        }
         if (value?.error || value?.type === 'error' || value?.type === 'response.failed') failed = true;
         if (value?.candidates?.some?.(c => c?.content?.parts?.some?.(p => !p.thought && p.text?.trim?.()))
             || value?.delta?.text?.trim?.() || (value?.type === 'response.output_text.delta' && value.delta?.trim?.())
@@ -90,11 +106,28 @@ export function observeResponse(response, finished) {
             else if (Object.keys(value).length && !value.usage) unknown = true;
         }
     };
+    const whole = value => {
+        data(value);
+        secondary?.onDocument?.(value);
+    };
     const chunk = value => {
         if (ended) return;
         const text = typeof value === 'string' ? value : value instanceof Uint8Array ? decoder.decode(value, { stream: true }) : '';
         if (!text) { if (value?.data) { try { data(JSON.parse(value.data)); } catch { /* Unknown SSE format. */ } } return; }
         received = true;
+        if (format === 'detect') {
+            if (!text.trimStart()) return;
+            format = /^\s*\{/.test(text) ? 'json' : 'events';
+        }
+        if (format === 'json') {
+            if (tail.length + text.length > MAX_BODY) {
+                tail = '';
+                format = 'oversized';
+                secondary.oversized = true;
+            } else tail += text;
+            return;
+        }
+        if (format === 'oversized') return;
         tail += text;
         let newline;
         while ((newline = tail.indexOf('\n')) >= 0) {
@@ -103,7 +136,7 @@ export function observeResponse(response, finished) {
                 try { data(JSON.parse(line.slice(5).trim())); } catch { /* Incomplete/unsupported data. */ }
             }
         }
-        if (tail.length > 8192) tail = ''; // Bounded observation; never retain whole responses.
+        if (tail.length > 8192) tail = ''; // Keep SSE observation bounded to a partial line.
     };
     for (const method of ['json', 'text']) {
         const original = response[method];
@@ -114,8 +147,8 @@ export function observeResponse(response, finished) {
             try { result = original.apply(this, args); } catch (error) { structuredRead--; readFailed(error); throw error; }
             result.then(value => {
                 structuredRead--;
-                if (method === 'json') data(value);
-                else { try { data(JSON.parse(value)); } catch { chunk(value); } }
+                if (method === 'json') whole(value);
+                else { try { whole(JSON.parse(value)); } catch { chunk(value); } }
                 finish(true);
             }, error => { structuredRead--; readFailed(error); });
             return result;
@@ -155,35 +188,15 @@ export function observeResponse(response, finished) {
     return response;
 }
 
-export function installRequestTrace({ context, getEvent, record, helperTrace, onTransport = () => {}, host = globalThis, now = Date.now }) {
-    let disposed = false, sequence = 0, notification = 0;
+export function installRequestTrace({ context, getEvent, bindMain, record, getHelper = () => null, onTransport = () => {}, onChatRename, host = globalThis, now = Date.now }) {
+    let disposed = false, sequence = 0;
     const active = new Set(), fingerprints = new Map(), secondarySignals = new WeakSet();
     const salt = globalThis.crypto?.randomUUID?.() || `${Math.random()}-${now()}`;
-    const bus = context()?.eventSource, types = context()?.eventTypes || {};
-    const watched = new Map(['GENERATION_STARTED', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']
-        .filter(key => types[key]).map(key => [types[key], key]));
-    const originalEmit = bus?.emit;
+    const types = context()?.eventTypes || {};
     const log = (stage, status, message, details, owner) => {
         try { record(stage, status, message, details, owner); } catch { /* Logging cannot affect host execution. */ }
     };
     const snapshotEvent = () => { try { return getEvent(); } catch { return null; } };
-    const helperEvidence = stack => { try { return helperTrace?.evidence(stack) || {}; } catch { return {}; } };
-    function wrappedEmit(name, ...args) {
-        let helper = {};
-        if (!disposed) { try { helper = helperTrace?.onEvent(name, args) || {}; } catch { /* Optional helper. */ } }
-        if (!disposed && watched.has(name)) {
-            const type = typeof args[0] === 'string' ? args[0] : args.find(value => typeof value === 'string');
-            const preview = name === types.GENERATION_STARTED && args[2] === true;
-            log(preview ? '提示词预览通知' : '生成通知来源', 'info', preview
-                ? '酒馆正在预览提示词，不计为主回合。'
-                : '记录到酒馆生成通知；通知次数不等于实际 HTTP 请求次数。插件调用链仅为来源线索。',
-                { notificationNumber: ++notification, notificationType: watched.get(name),
-                    generationType: requestGenerationType({ type: type || null }) || 'unknown', ...callerEvidence(new Error().stack), ...helper });
-        }
-        return originalEmit.call(this, name, ...args);
-    }
-    if (typeof originalEmit === 'function') bus.emit = wrappedEmit;
-
     async function fingerprint(payload) {
         if (!globalThis.crypto?.subtle) return null;
         const input = JSON.stringify({ messages: payload.messages, prompt: payload.prompt,
@@ -198,15 +211,39 @@ export function installRequestTrace({ context, getEvent, record, helperTrace, on
         const receiver = this || host;
         const forward = args => originalFetch.apply(receiver, args);
         const isRequest = input && typeof input === 'object' && typeof input.clone === 'function' && typeof input.url === 'string';
-        const route = endpointType(isRequest ? input.url : input);
         const method = String(init?.method ?? (isRequest ? input.method : 'GET')).toUpperCase();
-        if (disposed || !route || method !== 'POST') return forward([input, init]);
+        if (disposed || method !== 'POST') return forward([input,init]);
+        const route = endpointType(isRequest ? input.url : input,host.location);
+        if (!route) return forward([input,init]);
+        // Both hosts use this relative route before reloading. SillyTavern has
+        // no CHAT_RENAMED event and Luker's event arrives after the reload.
+        if (route === 'chat-rename') {
+            if (!onChatRename) return forward([input,init]);
+            let request;
+            try {
+                if (typeof init?.body === 'string') request = JSON.parse(init.body);
+                else if (isRequest && init?.body === undefined) request = await input.clone().json();
+            } catch { /* Unsupported rename body. */ }
+            const response = await forward([input, init]);
+            if (request && response.ok && !disposed) try {
+                const result = await response.clone().json();
+                if (result?.ok && !result.error) onChatRename(request, result);
+            } catch { /* Never interfere with the host's own response. */ }
+            return response;
+        }
+        let signal = init?.signal ?? (isRequest ? input.signal : null);
+        let ownRequest = !!signal && (secondarySignals.has(signal) || !!secondaryResponse(signal));
+        const helper = getHelper();
+        const local = route === 'chat-backend' || route === 'text-backend';
+        if (!local && !ownRequest && !hasActiveSecondary() && !(helper && route === 'chat-api')) return forward([input,init]);
+        let snapshot = !ownRequest && local ? snapshotEvent() : null;
+        if (!helper && !ownRequest && !snapshot?.run && !hasActiveSecondary()) return forward([input,init]);
         const started = now(), requestNumber = ++sequence, requestId = `请求 ${requestNumber}`;
-        const stack = new Error().stack;
-        const evidence = { ...callerEvidence(stack), ...helperEvidence(stack) };
-        const signal = init?.signal ?? (isRequest ? input.signal : null);
-        const ownRequest = !!signal && secondarySignals.has(signal);
-        const snapshot = ownRequest ? null : snapshotEvent();
+        let evidence = {};
+        if (helper) try {
+            const stack = new Error().stack;
+            evidence = { ...callerEvidence(stack), ...helper.evidence(stack) };
+        } catch { /* Optional diagnostics. */ }
         let nextArgs = [input, init], details = { requestId, requestNumber, endpointType: route, ...evidence };
         let transportEvent = null;
         try {
@@ -215,18 +252,41 @@ export function installRequestTrace({ context, getEvent, record, helperTrace, on
             if (typeof bodyText !== 'string' || bodyText.length > MAX_BODY) throw new Error('unsupported');
             const payload = JSON.parse(bodyText);
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('unsupported');
+            if (!ownRequest) {
+                const matched = secondarySignal(payload);
+                if (matched !== undefined) {
+                    ownRequest = true;
+                    signal = matched;
+                    snapshot = null;
+                } else if (route === 'external' || (!helper && !snapshot?.run)) return forward([input,init]);
+            }
+            if (ownRequest && TOOL_KEYS.some(key => Object.hasOwn(payload, key))) {
+                for (const key of TOOL_KEYS) delete payload[key];
+                nextArgs = [input, { ...init, body: JSON.stringify(payload) }];
+            }
             details.model = safeModel(payload.model);
             details.generationType = requestGenerationType(payload) || 'unknown';
-            details.requestRole = ownRequest ? 'secondary'
-                : ['quiet', 'impersonate'].includes(details.generationType) ? 'background'
-                    : snapshot?.run ? 'foreground' : 'unknown';
-            const identity = JSON.parse(bodyText);
-            if (snapshot?.injection) stripOwnedInjection(identity, snapshot.injection);
-            const hash = ownRequest ? null : await fingerprint(identity);
+            const background = ['quiet', 'impersonate', 'first_message'].includes(details.generationType);
+            const containsEvent = snapshot?.injection && inspectPrompt(payload,snapshot.injection,snapshot.event?.content).found;
+            const finalHook = route === 'chat-backend' ? types.CHAT_COMPLETION_SETTINGS_READY : types.TEXT_COMPLETION_SETTINGS_READY;
+            const primary = local && !ownRequest && ownsTransport(snapshot,payload,signal,finalHook,containsEvent);
+            if (background && containsEvent && stripOwnedInjection(payload,snapshot.injection))
+                nextArgs = [input,{ ...init,body:JSON.stringify(payload) }];
+            details.requestRole = ownRequest ? 'secondary' : background ? 'background' : primary ? 'foreground' : 'unknown';
+            if (primary && bindMain && snapshot.forced && !snapshot.run.cycleKey && snapshotEvent()?.run === snapshot.run) {
+                bindMain(snapshot.run);
+                snapshot = snapshotEvent();
+            }
+            let hash;
+            if (helper && !ownRequest) {
+                const identity = JSON.parse(bodyText);
+                if (snapshot?.injection) stripOwnedInjection(identity, snapshot.injection);
+                hash = await fingerprint(identity);
+            }
             // Never place a newly selected card's event into an earlier card's asynchronous request.
-            const current = ownRequest ? null : snapshotEvent();
+            const current = !ownRequest && local ? snapshotEvent() : null;
             const sameChat = Boolean(snapshot && current && snapshot.metadata === current.metadata && snapshot.owner === current.owner);
-            const stableEvent = sameChat && snapshot?.injection === current?.injection;
+            const stableEvent = sameChat && snapshot?.run === current?.run && snapshot?.injection === current?.injection;
             if (hash && sameChat) {
                 const key = current.owner + ':' + hash, previous = fingerprints.get(key);
                 if (previous && started - previous.time < 60000) {
@@ -237,14 +297,14 @@ export function installRequestTrace({ context, getEvent, record, helperTrace, on
                 fingerprints.set(key, { id: requestId, time: started, count: details.samePayloadCount || 1 });
                 if (fingerprints.size > 100) fingerprints.delete(fingerprints.keys().next().value);
             }
-            details.forceInjection = Boolean(current?.enabled && current.forced && stableEvent && current.injection);
+            details.forceInjection = Boolean(primary && current?.enabled && current.forced && stableEvent && current.injection);
             details.injectionTarget = 'none';
             if (!disposed && details.forceInjection) {
                 details.changed = forcePayload(payload, current.injection);
                 details.eventPresent = inspectPrompt(payload, current.injection, current.event?.content).found;
-                if (details.eventPresent) transportEvent = current;
+                if (primary && details.eventPresent) transportEvent = current;
                 details.injectionTarget = Array.isArray(payload.messages) || Array.isArray(payload.prompt) ? 'system' : 'prompt-prefix';
-                nextArgs = [input, { ...(init || {}), body: JSON.stringify(payload) }];
+                if (details.changed) nextArgs = [input, { ...(init || {}), body: JSON.stringify(payload) }];
                 log('实际请求强制注入', details.eventPresent ? 'success' : 'warn', details.eventPresent
                     ? '已将当前聊天的待用事件放入此实际生成请求。调用链中的插件是来源候选，不等于干扰者。'
                     : '请求格式或内容无法安全整理；不阻断请求，不虚报注入成功。', details, current.owner);
@@ -253,8 +313,10 @@ export function installRequestTrace({ context, getEvent, record, helperTrace, on
         } catch {
             log('实际请求检查', 'warn', '请求体格式不受支持，原样发送。未记录正文、URL、请求头或原始错误。', details, snapshot?.owner);
         }
+        if (!helper && !transportEvent && !ownRequest) return forward(nextArgs);
+        const secondary = ownRequest ? secondaryResponse(signal) : null;
         active.add(requestId);
-        const transport = phase => { try { onTransport(transportEvent, phase, details); } catch { /* Optional lifecycle observer. */ } };
+        const transport = phase => { if (transportEvent) try { onTransport(transportEvent, phase, details); } catch { /* Optional lifecycle observer. */ } };
         transport('start');
         log('实际请求开始', 'info', '开始等待此请求的响应头；实际请求编号可与生成通知区分。', { ...details, activeRequests: active.size }, snapshot?.owner);
         try {
@@ -271,7 +333,7 @@ export function installRequestTrace({ context, getEvent, record, helperTrace, on
                     { ...details, bodyReason: reason, httpStatus: response.status, durationMs: Math.max(0, now() - started), outcome: ok ? 'complete' : 'incomplete', activeRequests: active.size }, snapshot?.owner);
                 transport(ok ? 'complete' : reason === 'unrecognized-body' ? 'unknown' : 'failed');
             };
-            try { return observeResponse(response, bodyFinished); }
+            try { return observeResponse(response, bodyFinished, secondary); }
             catch { bodyFinished(false, 'unobservable'); return response; }
         } catch (error) {
             log('实际请求失败', 'error', error?.name === 'AbortError' ? '收到响应头前，请求已取消。' : '收到响应头前，请求发生错误。',
@@ -279,12 +341,13 @@ export function installRequestTrace({ context, getEvent, record, helperTrace, on
             active.delete(requestId); transport('failed'); throw error;
         }
     }
-    if (typeof originalFetch === 'function') host.fetch = wrappedFetch;
-    else log('传输层诊断', 'warn', '当前环境没有可观察的 fetch，仍使用酒馆请求钩子，无法记录实际 HTTP 发送。', {});
+    if (typeof originalFetch === 'function') {
+        try { host.fetch = wrappedFetch; } catch { /* A host can expose a read-only transport. */ }
+    }
+    if (host.fetch !== wrappedFetch) log('传输层诊断', 'warn', '无法监听页面请求，继续使用酒馆生成事件。传输层补写、空流恢复及聊天改名跟踪不可用。', {});
     return { markSecondary(signal) { if (signal && typeof signal === 'object') secondarySignals.add(signal); }, dispose() {
         disposed = true;
-        if (host.fetch === wrappedFetch) host.fetch = originalFetch;
-        if (bus?.emit === wrappedEmit) bus.emit = originalEmit;
+        try { if (host.fetch === wrappedFetch) host.fetch = originalFetch; } catch { /* A locked wrapper stays in pass-through mode. */ }
         fingerprints.clear();
     } };
 }

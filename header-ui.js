@@ -3,8 +3,9 @@ import { analyzePreset, presetRevision, saveAdaptation, presetCopy } from './pre
 import { completionPresets } from './api.js';
 
 export function mountHeaderUI(host, director, context) {
-    host.innerHTML = `<details class="red-headers" open><summary>酒馆预设</summary><div class="red-body">
+    host.innerHTML = `<details class="red-headers"><summary>酒馆预设</summary><div class="red-body">
       <label class="red-column">酒馆预设（必选）<select class="text_pole" required data-header="selected"></select></label>
+      <small data-header="list-error" role="alert" hidden>暂未读到酒馆预设。已保存的副本仍可使用，再次打开列表即可重试。</small>
       <small data-header="snapshot"></small>
       <small>初月会保留所选预设的副本，切换预设后才会替换。开启提示词参考时，仍会过滤能匹配到的主预设条目。</small>
       <div class="red-adapt">
@@ -23,6 +24,7 @@ export function mountHeaderUI(host, director, context) {
     const field = name => root.querySelector('[data-header="' + name + '"]');
     const adapt = field('adapt'), review = field('review'), rows = field('rows'), result = field('result');
     let last = '', controller = null, draft = null, retry = false, disposed = false, selection = null;
+    let names = [];
     function currentName(ctx) {
         return director.settingsState(ctx)?.headerPreset?.nativePresetName || '';
     }
@@ -54,19 +56,31 @@ export function mountHeaderUI(host, director, context) {
         }
         review.hidden = false; review.open = true; notify();
     }
-    function refresh() {
+    // Opening the preset picker is the only operation that needs the host list.
+    function loadNames() {
+        if (disposed || selection || controller) return;
+        try {
+            names = completionPresets(context(), 'openai');
+            field('list-error').hidden = names.length > 0;
+        } catch { field('list-error').hidden = false; }
+        refresh(true);
+    }
+    function refresh(updateOptions = false) {
         const ctx = context(), state = director.settingsState(), selected = state?.headerPreset?.nativePresetName || '';
         const copy = presetCopy(ctx, selected);
-        const names = completionPresets(ctx, 'openai'), key = JSON.stringify([names, selected, state?.owner, copy?.revision]);
+        const key = JSON.stringify([selected, state?.owner, copy?.revision]);
         if (last !== key) {
             last = key; notice.textContent = ''; review.open = false;
             closeReview(); retry = false;
             if (controller && !copy) controller.abort();
+            updateOptions = true;
+        }
+        if (updateOptions) {
             const placeholder = new Option('请选择酒馆预设', '');
             placeholder.disabled = true;
             select.replaceChildren(placeholder);
             for (const name of names) if (name) select.add(new Option(name, name));
-            if (selected && !names.includes(selected)) select.add(new Option(selected + (copy ? '（已保存副本）' : '（已不存在）'), selected));
+            if (selected && !names.includes(selected)) select.add(new Option(selected + (copy ? '（已保存副本）' : ''), selected));
         }
         select.value = selection?.name || selected;
         select.disabled = !state || director.busy || !!controller || !!selection;
@@ -81,13 +95,16 @@ export function mountHeaderUI(host, director, context) {
         root.dataset.busy = String(!!controller || !!selection || !!draft);
         for (const control of review.querySelectorAll('input,button')) control.disabled = !!controller || !!selection;
     }
+    root.ontoggle = () => { if (root.open) loadNames(); };
+    select.onfocus = loadNames;
+    select.onpointerdown = () => { if (select.ownerDocument.activeElement === select) loadNames(); };
     select.onchange = async () => {
         const ctx = context(), state = director.settingsState(ctx);
         if (!select.value || !state || selection || controller) return refresh();
-        const ref = nativeHeaderReference(select.value);
         const task = selection = { name: select.value, controller: new AbortController() };
         let message = '';
         try {
+            const ref = nativeHeaderReference(task.name);
             refresh();
             const loading = loadHeaderBody(ref, ctx, task.controller.signal);
             if (loading) await loading;

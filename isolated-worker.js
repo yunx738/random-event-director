@@ -17,8 +17,8 @@ function contentText(value) {
 async function readStream(response, includeFinish) {
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let buffer = '', text = '', json = false, hasEvents = false;
-    let finishReason, refusal;
-    const result = () => includeFinish ? { content: text, finish_reason: finishReason, refusal } : text;
+    let finishReason, refusal, toolCall = false;
+    const result = () => includeFinish || toolCall ? { content: text, finish_reason: finishReason, refusal, toolCall } : text;
     function consume(block) {
         const lines = block.split(/\r\n|\r|\n/);
         const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
@@ -33,6 +33,7 @@ async function readStream(response, includeFinish) {
         const frame = JSON.parse(data);
         if (frame?.error) throw failure(frame);
         const choice = frame?.choices?.[0];
+        toolCall ||= !!(choice?.delta?.tool_calls?.length || choice?.message?.tool_calls?.length || choice?.finish_reason === 'tool_calls');
         if (includeFinish) {
             finishReason = choice?.finish_reason ?? finishReason;
             refusal ||= Boolean(choice?.delta?.refusal || choice?.message?.refusal);

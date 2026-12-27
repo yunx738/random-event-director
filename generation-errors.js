@@ -39,6 +39,10 @@ const formatErrors = new Set(['invalid-json', 'invalid-response', 'invalid-event
 
 export function describeFailure(error, target, previous) {
     const reason = error instanceof GenerationError ? error.reason : error?.name === 'TimeoutError' ? 'timeout' : '';
+    if (reason === 'tool-calls') return { reason, formatStreak: 0, title: '副 AI 仅返回工具调用',
+        advice: '请检查预设或脚本的工具绑定，或在「设置 → 玩法偏好 → 生成偏好」中启用初月独立环境后重试。', action: '重试' };
+    if (reason === 'reasoning-only') return { reason, formatStreak: 0, title: '副 AI 只返回了推理内容',
+        advice: '这次响应中没有最终正文。初月已暂停生成，未自动重发请求。', action: '重试' };
     if (error?.phase === 'refinement') return { reason, formatStreak: 0, title: '剧情精炼未成功',
         advice: '可重试，或在设置中关闭剧情精炼后继续。', action: '重试' };
     const format = formatErrors.has(reason);

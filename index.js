@@ -2,7 +2,7 @@ import { Director, uuid, KEY, DEFAULT_SETTINGS_KEY, hasV3Data, chatIdentity } fr
 import { PresetLibrary } from './presets.js';
 import { HeaderLibrary } from './headers.js';
 import { ConnectionSettings } from './connections.js';
-import { isSecondaryPayload } from './request-isolation.js';
+import { isSecondaryPayload, markMainBody, matchesMainType } from './request-isolation.js';
 import { requestPool } from './api.js';
 import { mountUI } from './ui.js';
 import { Discussion } from './discussion.js';
@@ -47,7 +47,7 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
     const context = () => host.getContext();
     const ctx = context(), bus = ctx.eventSource, events = ctx.eventTypes;
     if (!bus?.on || !events?.GENERATION_STARTED || !ctx.setExtensionPrompt) throw new Error('酒馆缺少生成事件或隐藏提示词接口');
-    let ui, requestTrace, injectionActive = false;
+    let ui, requestTrace, injectionActive = false, refreshing = false, disposed = false;
     const diagnostics = new Diagnostics(context);
     const presets = new PresetLibrary({ storage: () => context().extensionSettings,
         persist: () => context().saveSettingsDebounced(), makeId: uuid });
@@ -57,7 +57,6 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
         persist: () => context().saveSettingsDebounced() });
     const director = new Director({ context, request: (ctx, messages, settings, signal, onProgress, kind) => {
         const config = connection.read();
-        requestTrace?.markSecondary(signal);
         director.trace('副 AI 连接', 'info', config.isolatedEnvironment ? '通过初月独立环境发送副 AI 请求。'
             : '使用当前副 AI 连接发送请求；请求内容和凭据不写入日志。', { connectionMode: config.mode }, undefined, '');
         return requestPool(ctx, messages, settings, signal, config, onProgress, kind);
@@ -78,7 +77,7 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
                 } catch { director.trace('注入存储检测', 'warn', '诊断无法读回扩展提示词；注入接口调用已完成，不改动生成流程。'); }
             }
         },
-        persist: snapshot => snapshot.saveMetadata(), changed: () => ui?.refresh(),
+        persist: snapshot => snapshot.saveMetadata(), changed: () => { if (ui) refreshUI(); },
         log: (...args) => console.warn(...args) });
     const snapshot = current => ({ owner: chatIdentity(current), metadata: current.chatMetadata });
     // A late installation may find an already loaded chat. During autoload the
@@ -91,14 +90,14 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
     new Discussion(director);
     const promptPreview = new PromptPreview(director, context);
     director.readMainPrompt = (...args) => promptPreview.read(...args);
-    const helperTrace = installTavernHelperTrace({ context, doc, record: (...args) => director.trace(...args) });
-    diagnostics.refreshScripts = () => helperTrace.query();
-    requestTrace = installRequestTrace({ context, helperTrace, getEvent: () => {
-        const state = director.viewState(), run = director.run;
+    diagnostics.startDeep = () => installTavernHelperTrace({ context, doc, record: (...args) => director.trace(...args) });
+    requestTrace = installRequestTrace({ context, getHelper: () => diagnostics.helper, getEvent: () => {
+        const state = director.viewState();
         if (!state?.enabled) return null;
-        if (state?.forceInjection && run && !run.cycleKey && !run.completed && !run.stopped) director.intercept(run.type);
         return director.forcedEvent(state);
     },
+        bindMain: run => { if (run === director.run && !run.cycleKey) director.intercept(run.type); },
+        onChatRename: (request, result) => director.archive.renamed(context(), request, result),
         onTransport: (...args) => director.transport(...args), record: (...args) => director.trace(...args) });
     const bindings = [], outgoingBindings = [];
     function listen(name, fn, late = false) {
@@ -106,6 +105,7 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
         const guarded = (...args) => {
             if (name === 'GENERATION_STARTED' && args[2] === true) {
                 promptPreview.start(args[1], true);
+                if (!diagnostics.helper) director.trace('提示词预览通知','info','酒馆正在预览提示词，不计为主回合。');
                 return;
             }
             if (name === 'GENERATE_AFTER_DATA' && args[1] === true) {
@@ -131,13 +131,25 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
         try { director.intercept(type); } catch (e) { director.trace('注入异常', 'error', errorCategory(e)); director.clear(); director.fail(e); }
     };
     globalThis.randomEventDirectorInterceptor = interceptor;
-    const refreshUI = () => { if (!ui) ui = mountUI(director, context, doc); else ui.refresh(); };
+    function refreshUI() {
+        if (refreshing || disposed) return;
+        refreshing = true;
+        try {
+            if (ui) ui.refresh();
+            else ui = mountUI(director, context, doc);
+        } catch (error) {
+            director.trace('初月窗口','warn','界面暂不可用，保留当前生成和事件进度。' + errorCategory(error));
+        } finally { refreshing = false; }
+    }
     let lastLoad;
     function onChat() {
         const current = context(), next = snapshot(current);
         const stored = current.chatMetadata?.[KEY], length = current.chat?.length;
         if (lastLoad && lastLoad.owner === next.owner && lastLoad.metadata === next.metadata
-            && lastLoad.stored === stored && lastLoad.length === length) return;
+            && lastLoad.stored === stored && lastLoad.length === length) {
+            if (!ui) refreshUI();
+            return;
+        }
         director.loadedChat = next;
         lastLoad = { ...next, stored, length };
         if (!director.chatLoading(current)) initializeSettings(current);
@@ -154,25 +166,76 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
     });
     listen('CHAT_CHANGED', onChat);
     listen('CHAT_LOADED', onChat);
-    listen('GENERATION_STARTED', (...args) => { if (!active()) return; director.start(...args); rearmOutgoing(); ui?.refresh(); });
-    listen('GENERATION_STOPPED', (...args) => { if (!active()) return; director.stop(false, eventGenerationType(args)); ui?.refresh(); });
-    listen('GENERATION_ENDED', (...args) => { if (!active()) return; director.end(eventGenerationType(args)); ui?.refresh(); });
+    // Slash commands end before the host shows its stop button, so they do not
+    // necessarily emit GENERATION_ENDED. Previews still start at the first hook.
+    function startGeneration(type, options, dryRun) {
+        if (dryRun || !active() || context().onlineStatus === 'no_connection') return;
+        director.start(type, options); rearmOutgoing(); refreshUI();
+    }
+    listen('GENERATION_STARTED', (...args) => {
+        if (!events.GENERATION_AFTER_COMMANDS) startGeneration(...args);
+    });
+    listen('GENERATION_AFTER_COMMANDS', startGeneration);
+    listen('GENERATION_STOPPED', (...args) => { if (!active()) return; director.stop(false, eventGenerationType(args)); refreshUI(); });
+    listen('GENERATION_ENDED', (...args) => { if (!active()) return; director.end(eventGenerationType(args)); refreshUI(); });
     listen('MESSAGE_RECEIVED', (...args) => active() && director.receive(...args));
     listen('MESSAGE_EDITED', id => active() && director.invalidate('edit', id));
-    listen('MESSAGE_DELETED', id => active() && director.invalidate('delete', id));
+    listen('MESSAGE_DELETED', (length, details) => active() && director.invalidate('delete', length, details));
     listen('MESSAGE_SWIPED', id => active() && director.invalidate('swipe', id));
-    listen('MESSAGE_SWIPE_DELETED', id => active() && director.invalidate('swipe', id));
+    listen('MESSAGE_SWIPE_DELETED', data => active() && director.invalidate('swipe-delete', data));
     const userStop = event => { if (event.target?.closest?.('#mes_stop') && active()) {
         director.stop(true);
-        ui?.refresh();
+        refreshUI();
     } };
     doc.addEventListener?.('click', userStop, true);
+    // Both hosts filter the assembled array but retain its message objects.
+    // Capture ownership before other send hooks can replace the messages.
+    const mainRequests = new WeakMap();
+    function ownsMessages(run, payload) {
+        return mainRequests.get(payload) === run || (Array.isArray(payload?.messages)
+            && payload.messages.some(row => mainRequests.get(row) === run));
+    }
+    if (events.CHAT_COMPLETION_SETTINGS_READY && bus.makeFirst) {
+        const remember = payload => {
+            const run = director.run;
+            if (run && !run.completed && !run.stopped && ownsMessages(run, payload)) mainRequests.set(payload, run);
+        };
+        bus.makeFirst(events.CHAT_COMPLETION_SETTINGS_READY, remember);
+        bindings.push([events.CHAT_COMPLETION_SETTINGS_READY, remember]);
+    }
     function observeRequest(payload, dryRun, stage, final = false) {
         if (isSecondaryPayload(payload)) return;
         if (dryRun || payload?.dryRun === true) return;
         const state = director.viewState(), run = director.run;
+        const live = state?.enabled && run && run.owner === state.owner && run.metadata === context().chatMetadata;
+        const main = live && matchesMainType(run,payload);
+        if (state?.forceInjection && main && !final && Array.isArray(payload?.prompt)) {
+            for (const row of payload.prompt) if (row && typeof row === 'object') mainRequests.set(row,run);
+        }
+        // Template hints are independent of whether an event is being injected.
+        // In particular, force mode can exit early without a pending event.
+        if (state?.enabled && state.storyMode && state.doupoChoice !== 'on' && state.storyIndex?.materials &&
+            run && director.busy && !run.completed && !run.stopped && !run.overlapped && !run.ownershipUncertain &&
+            run.owner === state.owner && run.metadata === context().chatMetadata) {
+            const kind = requestGenerationType(payload);
+            if (final && (!kind || kind === run.type) && (ownsMessages(run,payload) ||
+                (typeof payload.prompt === 'string' && kind === run.type))) {
+                try { director.story.observeBranches(run, state.storyIndex, payload); }
+                catch { /* Optional template hints must not interrupt outgoing injection. */ }
+            }
+        }
         if (state?.enabled && state.forceInjection) {
-            if (run && !run.cycleKey && !run.stopped && !run.completed && run.metadata === context().chatMetadata) {
+            if (!live) return;
+            const existing = state.cycles?.[run.cycleKey]?.injection;
+            if (!main) {
+                if (final && existing) stripOwnedInjection(payload,existing);
+                return;
+            }
+            // Only the assembly chain can claim an unmarked chat-completion
+            // request. Independent plugins also use the host's final hook.
+            if (final && Array.isArray(payload?.messages) && !ownsMessages(run,payload) &&
+                !(existing && inspectPrompt(payload,existing).found)) return;
+            if (!run.cycleKey) {
                 try { director.intercept(run.type); } catch { /* Keep the selected event available to the transport fallback. */ }
             }
             const current = director.forcedEvent(state);
@@ -182,9 +245,10 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
             if (final && run && !run.stopped && !run.completed && run.metadata === current.metadata && check.found) {
                 run.injected = true; if (director.diagnosticRun) director.diagnosticRun.injected = true;
                 director.requestChecked(check, true);
+                markMainBody(run,payload,current.injection);
             }
             director.trace(final ? '强制注入对象' : stage, check.found ? 'success' : 'warn',
-                check.found ? '强制模式已在此请求中检测到事件；不因后台类型、重生成或并发归属不明跳过。'
+                check.found ? '已在当前聊天的生成请求中检测到本轮事件。'
                     : '此阶段没有检测到事件，继续等待传输层检查；没有新抽取事件。',
                 { generationType: requestGenerationType(payload) || 'unknown', injectionTarget: Array.isArray(payload?.messages) ? 'system' : 'prompt-prefix',
                     forceInjection: true, changed: Boolean(changed), characters: current.injection.length });
@@ -207,6 +271,22 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
             director.trace('请求归属检查', 'skip', '此请求没有足够的主回合归属信息，或生成类型不同；不将后台请求当作主回复检测。'); return;
         }
         if (!director.busy || !director.diagnosticRun?.eligible) return;
+        if (!final && Array.isArray(payload?.prompt)) {
+            run.assembledMessages = true;
+            for (const row of payload.prompt) if (row && typeof row === 'object') mainRequests.set(row, run);
+        }
+        // Independent generators also call the final hook with type "normal".
+        // Never add an event to an unrelated request or use it to confirm delivery.
+        if (final && Array.isArray(payload?.messages) && !ownsMessages(run, payload)) {
+            const check = cycle?.injection && inspectPrompt(payload, cycle.injection, cycle.event?.content);
+            if (!check?.found) {
+                // With no identifiable main request, keep the event pending. A
+                // later verified send can still confirm it, but never patch this one.
+                if (!run.assembledMessages && !run.requestFinal && check)
+                    director.requestChecked(state.outgoingInjection ? { readable: false } : check, true);
+                return;
+            }
+        }
         if (final) director.requestChecked({ readable: false }, true);
         // The final event carries a type, unlike prompt-ready. Never force a repair into
         // an untyped request that might be a helper's independent recall or summary.
@@ -260,25 +340,30 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
     listen('TEXT_COMPLETION_SETTINGS_READY', data => {
         observeSafely(data, false, 'Text Completion 发送前检测', true);
     }, true);
-    diagnostics.record('插件加载', 'success', '导演系统已启动。记录实际请求、完整响应、注入对象和可识别的插件调用链；未知来源不作归因。不记录聊天正文、密钥、请求头或完整提示词。',
+    diagnostics.record('插件加载', 'success', '导演系统已启动。日常日志记录初月自身运行状态，深度诊断可临时追踪其他插件的调用。',
         { assembledHook: !!events.GENERATE_AFTER_DATA, requestHook: !!events.CHAT_COMPLETION_SETTINGS_READY }, { owner: null });
     if (!events.GENERATE_AFTER_DATA) diagnostics.record('宿主兼容性', 'warn', '酒馆没有提供主请求组装事件；部分注入检测不可用，不能据此判定注入失败。', {}, { owner: null });
     if (!bus.makeLast) diagnostics.record('宿主兼容性', 'warn', '宿主没有监听顺序调整接口；发送前整理仍可运行，但无法确保排在后加载的扩展之后。', {}, { owner: null });
     rearmOutgoing();
     if (ctx.extensionPrompts?.[PROMPT_KEY]?.value) director.clear();
     if (!director.chatLoading(ctx)) director.archive.enter(ctx);
-    refreshUI();
+    if (!doc.body && doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', refreshUI, { once:true });
+    else refreshUI();
     function onPageHide(event) {
         // A cached page resumes with its existing plugin instance and event bindings.
         if (!event.persisted) dispose();
     }
     function dispose() {
+        if (disposed) return;
+        disposed = true;
         promptPreview.cancel();
         requestTrace.dispose();
-        for (const [name, handler] of bindings) bus.removeListener(name, handler);
-        helperTrace.dispose();
+        for (const [name, handler] of bindings) bus.removeListener?.(name, handler);
+        diagnostics.setDeep(false);
+        doc.removeEventListener?.('DOMContentLoaded',refreshUI);
         doc.removeEventListener?.('click', userStop, true);
-        director.dispose(); ui?.dispose();
+        director.dispose();
+        try { ui?.dispose(); } catch { /* A removed host panel must not leave the instance registered. */ }
         if (globalThis.randomEventDirectorInterceptor === interceptor) delete globalThis.randomEventDirectorInterceptor;
         globalThis.removeEventListener?.('pagehide', onPageHide);
         if (globalThis[INSTANCE_KEY]?.director === director) delete globalThis[INSTANCE_KEY];

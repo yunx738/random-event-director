@@ -80,10 +80,14 @@ export async function requestAI(d, ctx, messages, state, controller, timeout, ca
     try {
         d.trace('副 AI 请求','info',label + ' · 正在等待副 AI 返回。',{ finalChars: outbound.reduce((sum, message) => sum + (message.content?.length || 0), 0) },state.owner,'');
         d.progressChanged?.();
-        const raw = await Promise.race([d.request(ctx,outbound,state,signal, n => { job.chars = n; }, kind),limit.promise]);
+        const raw = await Promise.race([d.request(ctx,outbound,state,signal, (n, source) => {
+            job.chars = n;
+            if (source === 'recovered-json') job.recoveredJson = true;
+        }, kind),limit.promise]);
         signal.throwIfAborted();
         const chars = typeof raw === 'string' ? raw.length : 0;
-        d.trace('副 AI 返回','success',label + ' · 已收到响应。',{characters:chars},state.owner,'');
+        const note = job.recoveredJson ? '已从同一次响应的完整 JSON 中取回正文，未重发请求。' : '已收到响应。';
+        d.trace('副 AI 返回','success',label + ' · ' + note,{characters:chars},state.owner,'');
         if (!['diagnose', 'refinement','batch'].includes(kind) && d.diagnostics?.enabled && typeof raw === 'string') {
             const safe = redactor(config?.apiKey);
             const entries = (applied || kind === 'adapt' ? copy?.entries || [] : []).map((e,i) => {

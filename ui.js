@@ -7,10 +7,10 @@ import { CURRENT_VERSION } from './updates.js';
 import { settingHelp } from './settings-layout.js';
 import { plays, currentPlay, playAdvice } from './play-styles.js';
 import { linked } from './doupo.js';
+import { mountStoryVectors } from './story-vector-ui.js';
 
 export function mountUI(director, context, doc = document) {
-    const host = doc.querySelector('#extensions_settings2') || doc.querySelector('#extensions_settings');
-    if (!host) return null;
+    if (!doc?.body) return null;
     doc.querySelector('#random_event_director_panel')?.remove();
     const root = doc.createElement('details');
     root.id = 'random_event_director_panel'; root.className = 'red-panel';
@@ -42,7 +42,7 @@ export function mountUI(director, context, doc = document) {
       </section>
       <div data-role="connection-host"></div>
       <section class="red-settings-section" data-role="story-settings" hidden><h3>黄昏 · 剧情模式</h3><div class="red-settings-content">
-        <p class="red-help" data-role="story-index-status" role="status"></p>
+        <p class="red-generation-note" data-role="story-index-status" role="status"></p>
         <progress class="red-index-progress" data-role="story-progress" aria-label="世界书索引进度" hidden></progress>
         <div data-role="story-index-summary" class="red-index-summary" hidden>
           <strong data-role="story-voice"></strong><span data-role="story-counts"></span>
@@ -50,11 +50,12 @@ export function mountUI(director, context, doc = document) {
           <label>角色类型<select data-index-field="characterMode">${Object.entries(castNames).map(([v,n])=>`<option value="${v}">${n}</option>`).join('')}</select></label>
           <small>调整后下次准备事件池时生效，无需重建索引。</small>
         </div>
+        <div data-role="story-vectors" class="red-settings-content"></div>
         <div class="red-setting-row"><label><input type="checkbox" data-setting="storyManual"> 取消自动投掷</label>
         ${settingHelp('剧情模式自动投掷', '<p>默认在本段剧情完成后自动准备下一段。勾选后等待你再次投掷；手动结束后也会停下。</p>')}</div>
         <div class="red-actions"><button type="button" class="menu_button" data-action="story-index">重建剧情索引</button><button type="button" class="menu_button" data-action="story-end">结束当前剧情</button></div>
         <button type="button" class="menu_button red-cancel-preparation" data-action="cancel-index" hidden>取消读取世界书</button>
-        ${settingHelp('剧情世界书', '<p>只读角色卡内嵌的世界书，包含停用条目。首次手动分批发送给副 AI，按书的大小可能产生多次调用。中断后可继续，重建成功才替换已有索引。</p><p>按正文日期、当前卷章和近期经历选择资料。无预设剧情时也能使用。可手动修改识别结果，切换类型会清空旧候选，保留进行中的剧情。</p>')}
+        ${settingHelp('剧情世界书', '<p>初月只读卡内世界书，包含停用条目。超长条目在本地分段，副 AI 根据目录和选段判断全书类型，尽量一次完成。资料多时可能分批调用并产生费用。中断后可继续，重建成功才替换已有索引。</p><p>本地定位参考正文日期、卷章和近期经历。向量辅助还会查找语义相近的段落，连接失败时回到本地定位。切换定位方式无需重建索引。</p><p>没有预设剧情也能使用。手动调整剧情或角色类型会清空旧候选，保留进行中的剧情。</p>')}
       </div></section>
       <details class="red-settings-section"><summary>事件追踪与收尾</summary><div class="red-settings-content">
         <label class="red-column">事件追踪栏<select class="text_pole" data-setting="trackerDisplay"><option value="auto">7 秒后收起</option><option value="always">始终显示</option><option value="hidden">完全隐藏</option></select></label>
@@ -84,9 +85,9 @@ export function mountUI(director, context, doc = document) {
         <label class="red-column">事件注入方式<select class="text_pole" data-setting="injectionMode">
         <option value="user">现有方式 · 随用户消息</option>
         <option value="system">兼容方式 · 独立系统消息</option>
-        <option value="force">强制注入 · 每个生成请求</option>
+        <option value="force">强制注入 · 主聊天与重试</option>
         </select></label>
-        ${settingHelp('事件注入方式', '<p>兼容方式使用独立系统消息。强制方式把本轮待用事件加入每个可识别的生成请求，包括后台、重试和未知类型请求；完整正文成功后结束本轮。生成过程中暂不能切换。</p>')}
+        ${settingHelp('事件注入方式', '<p>兼容方式使用独立系统消息。强制方式会在主聊天及其重试发送前检查并补回本轮事件。跳过后台、代写、初月副 AI 和无法确认归属的请求。生成过程中暂不能切换。</p>')}
       </div></section>
       <details class="red-advanced"><summary>高级设置<small>事件池 · 回合 · 超时</small></summary><div class="red-settings-grid">
         <div class="red-setting-row red-setting-wide"><label><input type="checkbox" data-setting="smartExtract"> 智能提取正文</label>
@@ -101,7 +102,7 @@ export function mountUI(director, context, doc = document) {
         <label class="red-column" data-role="timeout-field" hidden>最多等待（秒）<input id="red-ai-timeout" class="text_pole" type="number" min="5" max="600" data-setting="timeoutSeconds"></label>
         ${settingHelp('副 AI 生成时间', '<p>默认勾选“不限时”，等待生成完成，可手动停止。取消勾选后按填写的秒数限制，范围为 5～600 秒。</p><p>适用于事件生成、小窗讨论和世界书首次读取；API 服务自身的超时限制仍有效。</p>')}</div>
         <div class="red-setting-row red-setting-wide"><label><input type="checkbox" data-setting="outgoingInjection"> 增强事件注入</label>
-        ${settingHelp('增强事件注入', '<p>用于前两种注入方式：发送前补回缺失的本轮事件、整理重复副本，保留其他插件的内容。遇到特殊预设不兼容时可关闭。</p><p>强制方式始终补写事件，不受此开关影响。</p>')}</div>
+        ${settingHelp('增强事件注入', '<p>用于前两种注入方式。发送前补回缺失的本轮事件、整理重复副本，保留其他插件的内容。遇到特殊预设不兼容时可关闭。</p><p>强制方式对已确认的主请求始终检查补写，不受此开关影响。</p>')}</div>
         <div class="red-setting-row red-setting-wide"><label><input type="checkbox" data-setting="allowCrises"> 允许重大危机事件</label></div>
       </div></details>
 
@@ -115,8 +116,9 @@ export function mountUI(director, context, doc = document) {
       <details data-role="pool"><summary>查看事件池（可能剧透）</summary><div data-role="events"></div></details>
       <p data-role="status" aria-live="polite"></p>
       </div>`;
-    host.append(root);
+    // Build the panel offscreen. Its final home is the director window.
     const connectionUI = mountConnectionUI(root.querySelector('[data-role="connection-host"]'), director, doc);
+    const vectorUI = mountStoryVectors(root.querySelector('[data-role="story-vectors"]'), director, context);
     const headerUI = mountHeaderUI(root.querySelector('[data-role="header-host"]'), director, context, doc);
     const presetUI = mountPresetUI(root.querySelector('[data-role="preset-host"]'), director, context, doc);
     let notice = '', lastOwner = null, workspace;
@@ -130,10 +132,13 @@ export function mountUI(director, context, doc = document) {
         root.classList.toggle('red-dusk', Boolean(s?.storyMode));
         field('story-settings').hidden = !s?.storyMode;
         const inDoupo = linked(context(),chat);
+        vectorUI.refresh(chat, inDoupo);
         const index = chat?.storyIndex, ready = indexed(index), draft = chat?.storyDraft;
         const progress = field('story-progress');
-        progress.hidden = inDoupo || !draft;
-        if (draft) { progress.max = draft.entries.length; progress.value = draft.rows.length; }
+        const vectors = director.fill?.vectorProgress;
+        progress.hidden = inDoupo || !(draft || vectors);
+        if (vectors) { progress.max = vectors.total; progress.value = vectors.done; }
+        else if (draft) { progress.max = draft.entries.length; progress.value = draft.rows.length; }
         field('story-index-status').textContent = indexProgress(chat,director.fill) || (ready
             ? '索引已保存 · ' + (chat.storyReferenceLabel || '等待定位') + (chat.storyEpisode ? ' · 已展开 ' + chat.storyEpisode.turns + ' 回合' : '')
             : '首次使用需手动读取卡内世界书。');
@@ -297,8 +302,16 @@ export function mountUI(director, context, doc = document) {
     };
     root.addEventListener('change', onChange); root.addEventListener('input', onInput); root.addEventListener('click', onClick);
     field('pool').addEventListener('toggle', refresh);
-    workspace = mountWorkspace(director, context, root, host, doc, refresh);
-    return { refresh, dispose() { workspace.dispose(); connectionUI.dispose(); headerUI.dispose(); presetUI.dispose(); root.removeEventListener('change', onChange); root.removeEventListener('input', onInput); root.removeEventListener('click', onClick); root.remove(); } };
+    function dispose() {
+        workspace?.dispose();
+        connectionUI.dispose(); vectorUI.dispose(); headerUI.dispose(); presetUI.dispose();
+        root.removeEventListener('change', onChange); root.removeEventListener('input', onInput);
+        root.removeEventListener('click', onClick); field('pool').removeEventListener('toggle', refresh);
+        root.remove();
+    }
+    try { workspace = mountWorkspace(director, context, root, doc, refresh); }
+    catch (error) { dispose(); throw error; }
+    return { refresh, dispose };
 }
 import { mountPresetUI } from './preset-ui.js';
 import { mountConnectionUI } from './connection-ui.js';

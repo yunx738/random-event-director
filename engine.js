@@ -4,31 +4,18 @@ import { requestAI, checked, reports } from './ai-output.js';
 import { rememberScene } from './pool-capacity.js';
 import { rememberInspiration } from './inspiration.js';
 import { activeTrack, prepareTrack, endingPrompt, validFloor, recordFloor, readEnding, progressLength, MIN_PROGRESS_LENGTH } from './event-progress.js';
-import { reading, requestReading, learnReading, hasNarrativeContent } from './story-text.js';
+import { reading, requestReading, learnReading, hasNarrativeContent, bookHistoryEnd, hasPoolReply } from './story-text.js';
 import { trimPromptHistory } from './main-prompt.js';
 import { chatIdentity } from './chat-identity.js';
+import { KEY, floorMarker, bindReply, markInterrupted, clearEnding, clearOldTurnMarkers, turnAnchor } from './floor-markers.js';
+import { saveChatState, persistReply } from './chat-writes.js';
 import { inheritDefaultCopy } from './preset-adaptation.js';
-export { chatIdentity };
+export { chatIdentity, KEY };
 import { plays, currentPlay, NEW_CHAT_PLAY } from './play-styles.js';
-export const KEY = 'random_event_director_v1';
 // 2.x and 3.0.0 both wrote version: 1. These fields only appeared in 3.0.
 export function hasV3Data(state) {
     return typeof state?.smartExtract === 'boolean' || typeof state?.allowCrises === 'boolean'
         || state?.storyIndex?.version === 3 || Array.isArray(state?.storyDraft?.batches);
-}
-function clearOldTurnMarkers(chat) {
-    let changed = false;
-    function clear(row) {
-        if (row?.extra && Object.hasOwn(row.extra, KEY)) {
-            delete row.extra[KEY];
-            changed = true;
-        }
-    }
-    for (const message of chat) {
-        clear(message);
-        if (Array.isArray(message?.swipe_info)) message.swipe_info.forEach(clear);
-    }
-    return changed;
 }
 export const DEFAULTS = Object.freeze({ enabled: false, inspirationEnabled: true, writingStyle: '', storyLength: 'natural', strictPool: false, smartExtract: true, semanticRefinement: false, triggerProbability: 25, fixedRoundEnabled: false, fixedRoundInterval: 5, targetCount: 10,
     refillThreshold: 2, expiryTurns: 5, feimu: false, feimuLevel: 'balanced', majorEventTurns: 5, stageTurns: 3, storyTurns: 5, doupoTurns: 5, endingMode: 'fixed', trackerDisplay: 'auto', diceMode: 'pool', storyMode: false, storyManual: false, progressionMode: false, progressionCycles: 5, contextMessages: 6, hideDice: false,
@@ -159,7 +146,7 @@ export function parseEvents(text, count, makeId = uuid, messages, state, rule = 
     return result;
 }
 export function hiddenPrompt(event, preset = null, ctx = {}) { return injectionText(event, preset, ctx) + (event.castNote ? '\n新人物：' + event.castNote : ''); }
-function assistantTurns(chat) { return chat.filter(m => validFloor(m, m?.extra?.[KEY]?.confirmedFloor === true)).length; }
+function assistantTurns(chat) { return chat.filter(m => validFloor(m, floorMarker(m)?.confirmedFloor === true)).length; }
 export function sceneData(ctx, state, mainPrompt = '', plan = null) {
     const recent = (plan || reading(ctx, state)).recent;
     const card = ctx.characters?.[ctx.characterId] || {};
@@ -224,7 +211,21 @@ export class Director {
         this.previewState = { owner, saved, defaults, persona, view };
         return view;
     }
+    // updateChatMetadata can shallow-copy the active metadata without a chat event.
+    // Follow that copy only, never an old context or a replacement director state.
+    refreshChatMetadata(ctx) {
+        const ready = this.loadedChat, previous = ready?.metadata, next = ctx.chatMetadata;
+        if (!previous || previous === next || !ready.owner || typeof next?.integrity !== 'string'
+            || !next.integrity.trim() || next.integrity !== previous.integrity
+            || next[KEY] !== previous[KEY] || chatIdentity(ctx) !== ready.owner) return;
+        const live = this.context();
+        if (live.chatMetadata !== next || chatIdentity(live) !== ready.owner) return;
+        ready.metadata = next;
+        const session = this.archive?.session;
+        if (session?.owner === ready.owner && session.metadata === previous) session.metadata = next;
+    }
     chatLoading(ctx = this.context()) {
+        this.refreshChatMetadata(ctx);
         if (this.archive?.current(ctx)?.loading) return true;
         const ready = this.loadedChat;
         if (!ready) return false;
@@ -251,7 +252,7 @@ export class Director {
             }
             ctx.chatMetadata[KEY] = state;
             inheritDefaultCopy(ctx, state.headerPreset?.nativePresetName);
-            if (reset || clearedTurns) this.saveReset(ctx, owner, clearedTurns);
+            if (reset) saveChatState(this, ctx, state, { reset: true, messages: clearedTurns });
         }
         if (!Array.isArray(state.eventPool) || !state.cycles || typeof state.cycles !== 'object' || Array.isArray(state.cycles)) {
             throw new Error('聊天中的随机事件状态损坏；请关闭插件并重置状态');
@@ -309,8 +310,8 @@ export class Director {
         return this.viewState(ctx) || (ctx.extensionSettings ? config(ctx.extensionSettings[DEFAULT_SETTINGS_KEY] ?? NEW_CHAT_PLAY) : null);
     }
     mainPromptSnapshot(ctx = this.context()) {
-        const snapshot = ctx?.chatMetadata && this.mainPromptSnapshots.get(ctx.chatMetadata);
-        return snapshot?.owner === chatIdentity(ctx) ? snapshot.text : '';
+        const owner = ctx?.chatMetadata && this.mainPromptSnapshots.get(ctx.chatMetadata);
+        return owner && owner === chatIdentity(ctx) ? true : '';
     }
     async previewMainPrompt(ctx, state, signal, capture) {
         this.trace('提示词参考', 'info', '正在等待酒馆组装提示词，尚未请求生成候选。', {}, state.owner, '');
@@ -331,7 +332,7 @@ export class Director {
         if (signal?.aborted || this.disposed || this.context().chatMetadata !== ctx.chatMetadata)
             throw new GenerationError('cancelled', '提示词参考已取消');
         if (typeof text !== 'string' || !text.trim()) throw new GenerationError('empty-prompt', '未取得当前主提示词');
-        this.mainPromptSnapshots.set(ctx.chatMetadata, { owner: state.owner, text });
+        this.mainPromptSnapshots.set(ctx.chatMetadata, state.owner);
         this.trace('提示词参考', 'success', '已通过酒馆预览取得提示词，未向主 AI 发送请求。', { characters: text.length }, state.owner, '');
         this.changed();
         return text;
@@ -342,18 +343,24 @@ export class Director {
             ...rule, report:(...args) => this.trace(...args),
         }));
     }
-    async sceneReference(ctx, state, signal, learn = false) {
+    async sceneReference(ctx, state, signal, forPool = false) {
         let snapshot, preview = '';
-        const plan = reading(ctx, state, learn && !state.semanticRefinement, learn || state.semanticRefinement);
         try {
             preview = await this.previewMainPrompt(ctx, state, signal, value => { snapshot = value; });
         } catch (error) {
             if (signal?.aborted || this.disposed || this.context().chatMetadata !== ctx.chatMetadata) throw error;
             this.trace('提示词参考', 'warn', '预览不可用，改用近期正文与背景资料。', { reason: error.reason || 'preview' }, state.owner, '');
         }
+        // Another main reply may have started while the host was assembling the preview.
+        if (forPool && (this.busy || !hasPoolReply(this.context())))
+            throw new GenerationError('context-changed', '主聊天正在更新，已取消本次事件池准备。');
+        const plan = reading(ctx, state, forPool && !state.semanticRefinement, forPool || state.semanticRefinement,
+            bookHistoryEnd(ctx, preview));
+        let prepared;
         return {
             preview,
             compact: () => {
+                if (prepared) return prepared;
                 const rows = snapshot?.rows || (preview ? [{role:'', body:preview}] : []);
                 let compact;
                 try { compact = trimPromptHistory(rows, ctx.chat, plan, { matchWholeRowsAcrossRoles: state.semanticRefinement }); }
@@ -362,6 +369,16 @@ export class Director {
                     this.trace('上下文整理', 'warn', '本地历史匹配失败，使用当前可用的剧情资料。', {}, state.owner, '');
                 }
                 const cleanChars = rows.reduce((sum, row) => sum + row.body.length, 0);
+                // Some cards activate a whole outline in one preview row.
+                // Retrieve that entry through the same bounded section lookup
+                // as the saved book, leaving other preview material intact.
+                if (state.storyMode && state.doupoChoice !== 'on' && compact.text.length > 12000) {
+                    for (const e of state.storyIndex?.materials || []) {
+                        if (e.content?.length > 12000 && e.content.length <= compact.text.length && compact.text.includes(e.content)) {
+                            compact.text = compact.text.replaceAll(e.content,'');
+                        }
+                    }
+                }
                 this.trace('上下文整理', 'info', '已整理副 AI 的剧情资料。', {
                     promptChars: snapshot?.original ?? cleanChars,
                     promptFilteredChars: Math.max(0, (snapshot?.original ?? cleanChars) - cleanChars),
@@ -370,8 +387,9 @@ export class Director {
                     extractionMode: plan.extractionMode,
                     recentChars: compact.plan.recent.reduce((n, m) => n + m.text.length, 0),
                 }, state.owner, '');
-                if (learn) compact.plan.beforeFiltering = snapshot?.before ?? preview;
-                return compact;
+                if (forPool) compact.plan.beforeFiltering = snapshot?.before ?? preview;
+                prepared = compact;
+                return prepared;
             },
             plan,
         };
@@ -384,7 +402,7 @@ export class Director {
         const loading = pendingHeader(state.headerPreset, ctx, signal);
         if (loading) { await loading; signal?.throwIfAborted(); }
         const reference = await this.sceneReference(ctx, state, signal, true);
-        const material = state.storyMode ? await this.story.materials(ctx, state, signal, reference.preview, reference.plan, true) : null;
+        const material = state.storyMode ? await this.story.materials(ctx, state, signal, reference.compact().text, reference.plan) : null;
         const {text, plan} = await this.directorScene(ctx, state, signal, reference);
         const messages = poolPrompt(ctx, state, count, text, plan);
         if (state.storyMode) {
@@ -398,7 +416,7 @@ export class Director {
     }
     saveDefaults(values, ctx = this.context()) {
         if (!ctx.extensionSettings) throw new Error('酒馆扩展设置不可用，暂时无法保存默认设置');
-        const next = config({ ...config(ctx.extensionSettings[DEFAULT_SETTINGS_KEY]), ...values });
+        const next = config({ ...config(ctx.extensionSettings[DEFAULT_SETTINGS_KEY] ?? NEW_CHAT_PLAY), ...values });
         ctx.extensionSettings[DEFAULT_SETTINGS_KEY] = next;
         try { Promise.resolve(ctx.saveSettingsDebounced?.()).catch(e => this.log('[随机事件导演] 默认设置保存失败', e)); }
         catch (e) { this.log('[随机事件导演] 默认设置保存失败', e); }
@@ -407,31 +425,8 @@ export class Director {
     trace(stage, status, message, details = {}, owner, runId = this.diagnosticRun?.id || '') {
         try { this.diagnostics?.record(stage, status, message, details, { owner, runId }); } catch { /* optional diagnostics */ }
     }
-    canSaveChat(ctx, owner) {
-        const current = this.context();
-        return !this.disposed && !!owner && !this.chatLoading(current)
-            && ctx.chatMetadata === current.chatMetadata && owner === chatIdentity(current);
-    }
-    saveReset(ctx, owner, clearedTurns) {
-        if (!this.canSaveChat(ctx, owner)) return;
-        // Luker can save metadata alone. Changes to message/swipe extras need the chat writer.
-        const failed = error => this.log('[随机事件导演] 初始化保存失败', error);
-        try {
-            const saved = clearedTurns && ctx.saveChat ? ctx.saveChat() : this.persist(ctx);
-            Promise.resolve(saved).catch(failed);
-        } catch (error) { failed(error); }
-    }
-    save(ctx, state, restore = false) {
-        if (!this.canSaveChat(ctx, state.owner)) return;
-        try { this.archive?.save(ctx, state, restore); }
-        catch (error) { this.trace('独立事件存档', 'warn', error.message, {}, state.owner, ''); }
-        const failed = error => {
-            this.log('[随机事件导演] 状态保存失败', error);
-            this.trace('聊天存档', 'warn', '酒馆未能保存当前聊天进度。' + (error?.message || ''), {}, state.owner, '');
-        };
-        try { Promise.resolve(this.persist(ctx)).catch(failed); }
-        catch (error) { failed(error); }
-        this.changed();
+    save(ctx, state, options) {
+        saveChatState(this, ctx, state, options);
     }
     clear() { try { this.inject(''); } catch (e) { this.log('[随机事件导演] 清除注入失败', e); } }
     fail(e) {
@@ -585,14 +580,12 @@ export class Director {
             for (const cycle of Object.values(s.cycles)) if (cycle.status === 'pending') cycle.skipRecovery = true;
         }
         if (s.allowCrises && !next.allowCrises) removeUnusedCrises(s);
-        const enabledNow = !s.enabled && next.enabled;
         Object.assign(s, next);
         if (activateDoupo) s.doupoChoice = 'on';
         if (!s.enabled) { this.runAbortCleanup?.(); this.runAbortCleanup = null; this.cancelFill(); this.clear(); this.run = null; this.busy = false; }
         this.save(ctx, s);
         if (s.enabled && !this.busy && !activateDoupo && (!this.requireSetup || this.requireSetup())) {
-            if (enabledNow && s.discussion.guide) void this.discussion?.prepareGuide();
-            else void this.refill();
+            void this.refill();
         }
     }
     cancelFill() {
@@ -621,6 +614,11 @@ export class Director {
     poolExpired(ctx, s) {
         return !s.storyMode && !s.pendingEvent && s.eventPoolGenerationTurn != null &&
             assistantTurns(ctx.chat) !== s.eventPoolGenerationTurn;
+    }
+    discardReplayCandidates(s) {
+        // A new version of the same floor keeps the turn count and often the story date.
+        if (this.fill && this.fill.kind !== 'story-index') this.cancelFill();
+        this.invalidatePool(s);
     }
     decision(ctx, s) {
         const turn = assistantTurns(ctx.chat);
@@ -653,7 +651,7 @@ export class Director {
         const { marker, finished } = result;
         s.lastEventTurn = { id, key, slot, before, finished, cycle: structuredClone(cycle),
             closing: finished || (previous?.key === key && previous.closing) };
-        if (marker) this.persistReply(ctx, id, message);
+        if (marker) persistReply(this, ctx, id, message);
         this.trace('推进计数', 'success', '已记入有效正文楼层。', { replyFloor: id, previousTurns: t.turns - 1, turns: t.turns, duration: t.duration, characters: progressLength(message) });
         const smart = t.ending === 'smart' && (t.stageIndex !== 0 || t.event?.danger);
         const details = { startFloor: t.startFloor, replyFloor: id, turns: t.turns, duration: t.duration, closing: !!cycle.closing };
@@ -683,16 +681,7 @@ export class Director {
     }
     cleanShortReply(ctx, id, message, track) {
         if (track.endToken && message.mes?.includes(track.endToken) && readEnding(track, message))
-            this.persistReply(ctx, id, message);
-    }
-    persistReply(ctx, id, message) {
-        try {
-            ctx.updateMessageBlock?.(id, message);
-        } catch (e) { this.log('刷新事件正文失败', e); }
-        try {
-            const saved = ctx.saveChatDebounced ? ctx.saveChatDebounced() : ctx.saveChat?.();
-            Promise.resolve(saved).catch(e => this.log('保存事件正文失败', e));
-        } catch (e) { this.log('保存事件正文失败', e); }
+            persistReply(this, ctx, id, message);
     }
     replayTurn(ctx, s, message, id, generated) {
         const turn = s.lastEventTurn;
@@ -704,16 +693,11 @@ export class Director {
         }
         const track = structuredClone(before);
         const cycle = structuredClone(turn.cycle);
-        // Re-evaluate only this floor. Leave a prepared successor intact if the outcome is unchanged.
-        if (generated && message.extra) delete message.extra.chuyueEnd;
-        if (generated && message.swipe_info?.[message.swipe_id]?.extra)
-            delete message.swipe_info[message.swipe_id].extra.chuyueEnd;
+        // Re-evaluate only this floor. Keep the selected successor if the outcome is unchanged.
+        if (generated) clearEnding(message);
         const check = recordFloor(track, id, message, key, true);
         if (!check) return false;
-        message.extra ??= {};
-        message.extra[KEY] = { ...message.extra[KEY], cycleKey:key, confirmedFloor:true };
-        const swipe = message.swipe_info?.[message.swipe_id];
-        if (swipe) (swipe.extra ??= {})[KEY] = { ...message.extra[KEY] };
+        bindReply(message, key, true);
         if (check.finished !== turn.finished) {
             this.cancelFill();
             this.invalidatePool(s);
@@ -725,8 +709,8 @@ export class Director {
         } else if (slot === 'storyEpisode') {
             this.story.recordHistory(ctx, s, track, id, check.finished ? '已结束' : '进行中');
         }
-        if (check.marker && turn.finished === check.finished) this.persistReply(ctx,id,message);
-        this.save(ctx,s);
+        if (check.marker && turn.finished === check.finished) persistReply(this, ctx, id, message);
+        this.save(ctx, s, { messages: true });
         return true;
     }
     consumeGuide(s, cycle) {
@@ -745,18 +729,17 @@ export class Director {
             if (i < t.nextFloor) continue;
             if (i >= (t.stoppedFloor ?? Infinity) && !ctx.chat.slice(t.stoppedFloor, i).some(row => row.is_user && !row.is_system)) continue;
             const m = ctx.chat[i];
-            const confirmed = (notified && i === messageId) || m?.extra?.[KEY]?.confirmedFloor === true;
+            const confirmed = (notified && i === messageId) || floorMarker(m)?.confirmedFloor === true;
             if (!validFloor(m, confirmed) || progressLength(m) < MIN_PROGRESS_LENGTH) continue;
             let anchor = i - 1;
             while (anchor >= 0 && ctx.chat[anchor]?.is_system) anchor--;
-            const key = m.extra?.[KEY]?.cycleKey || ctx.chat[anchor]?.extra?.[KEY]?.anchorId
+            const key = floorMarker(m)?.cycleKey || floorMarker(ctx.chat[anchor])?.anchorId
                 || Object.keys(stages).find(k => stages[k].floorStart === i && matches(stages[k]));
             const c = stages[key];
             if (c && (!c.event || !matches(c) || c.skipRecovery || c.status === 'consumed')) continue;
             if (!c && (!t.turns || (!confirmed && !ctx.chat[anchor]?.is_user))) continue;
             const floorKey = key || this.makeId();
-            m.extra ||= {};
-            m.extra[KEY] = { ...m.extra[KEY], cycleKey: floorKey, confirmedFloor: !m.gen_finished && confirmed };
+            bindReply(m, floorKey, !m.gen_finished && confirmed);
             if (c) {
                 c.status = 'consumed';
                 if (c.event) c.event.status = 'consumed';
@@ -771,7 +754,7 @@ export class Director {
             if (activeTrack(s) !== t) break;
         }
         if (changed) {
-            this.save(ctx, s);
+            this.save(ctx, s, { messages: true });
             if (notified) {
                 if (this.run?.metadata === ctx.chatMetadata && !this.run.completed) {
                     this.run.completed = true;
@@ -861,9 +844,9 @@ export class Director {
     }
     async endProgression() {
         const ctx = this.context(), s = this.state(ctx);
-        if (!s || this.busy || this.disposed || !this.clearProgression(ctx, s)) return false;
+        if (!s?.progression || this.busy || this.disposed) return false;
         delete s.lastEventTurn;
-        return true;
+        return this.clearProgression(ctx, s);
     }
     beginMajor(ctx, s, event) {
         if (s.storyMode || s.diceMode === 'instant' || event?.instant || s.progressionMode || s.majorEvent || !event) return false;
@@ -913,6 +896,11 @@ export class Director {
     async endMajor() {
         const ctx = this.context(), s = this.state(ctx);
         if (!s?.majorEvent || this.disposed || this.busy) return false;
+        const pending = s.pendingEvent;
+        if (!s.majorEvent.started && pending?.guideId && pending.majorId === s.majorEvent.id &&
+            pending.guideId === s.discussion.guide?.id) {
+            s.discussion.guide = null;
+        }
         delete s.lastEventTurn;
         this.clearMajor(ctx, s);
         this.invalidatePool(s);
@@ -965,7 +953,9 @@ export class Director {
     }
     refill(replace = false, { draw = false, avoid } = {}) {
         if (this.disposed) return Promise.resolve(false);
-        const s = this.state();
+        let s;
+        try { s = this.state(); }
+        catch (error) { this.fail(error); return Promise.resolve(false); }
         if (!s?.enabled || (this.requireSetup && !this.requireSetup()) || (!replace && !s.headerPreset?.nativePresetName)) return Promise.resolve(false);
         if (!replace && !draw && s.discussion.guide && !s.pendingEvent && !activeTrack(s) &&
             !this.refillBlocked(s, 'pool', 'story', 'instant', 'guide')) return this.discussion?.prepareGuide();
@@ -1057,6 +1047,7 @@ export class Director {
         }
         if (this.busy && this.run && this.run.metadata === this.context().chatMetadata && !this.run.completed && !this.run.stopped && !this.run.signal?.aborted) {
             this.run.overlapped = true; this.run.ownershipUncertain = true;
+            (this.run.retryTypes ??= new Set()).add(type);
             this.run.extraStarts = (this.run.extraStarts || 0) + 1;
             this.trace('并发保护', 'warn', this.state()?.forceInjection
                 ? '已有主回合时再次收到正文开始通知；强制模式继续注入同一事件，实际请求次数请结合传输日志判断。'
@@ -1078,8 +1069,11 @@ export class Director {
         const last = ctx?.chat?.at(-1);
         const stream = ctx.streamingProcessor;
         const turn = s?.lastEventTurn;
-        const repeat = ['regenerate','swipe'].includes(type) && turn && (turn.id === ctx.chat.length - 1 ||
-            (turn.id === ctx.chat.length && last?.is_user)) ? turn : null;
+        const extending = ['continue', 'append'].includes(type);
+        const repeat = turn && (extending
+            ? !turn.finished && turn.id === ctx.chat.length - 1
+            : ['regenerate','swipe'].includes(type) && (turn.id === ctx.chat.length - 1 ||
+                (turn.id === ctx.chat.length && last?.is_user))) ? turn : null;
         const replayKey = repeat?.key || (REPLAY.has(type) && !last?.is_user ? last?.extra?.[KEY]?.cycleKey : null);
         this.run = s?.enabled ? { type, owner: s.owner, metadata: ctx.chatMetadata, replayKey, repeat, signal: options.signal,
             stopped: false, cycleKey: null, injected: false, completed: false, overlapped: this.backgroundStarts.length > 0,
@@ -1118,13 +1112,7 @@ export class Director {
         this.captureProcessor();
     }
     anchor(ctx) {
-        const user = ctx.chat.findLast(m => m.is_user && !m.is_system);
-        const message = user || ctx.chat.findLast(m => !m.is_system);
-        if (!message) return 'empty-chat';
-        message.extra ||= {};
-        message.extra[KEY] ||= {};
-        message.extra[KEY].anchorId ||= this.makeId();
-        return message.extra[KEY].anchorId;
+        return turnAnchor(ctx.chat, () => this.makeId());
     }
     intercept(type = 'normal') {
         const forced = this.state()?.forceInjection === true;
@@ -1279,10 +1267,11 @@ export class Director {
             event: current?.event || null };
     }
     transport(event, phase, details) {
-        const ctx = this.context(), run = event?.run, s = this.state(ctx);
-        if (!s?.forceInjection || !run || this.run !== run || run.completed || run.stopped
-            || event.metadata !== ctx.chatMetadata || event.owner !== s.owner
-            || details.requestRole !== 'foreground' || !details.eventPresent) return;
+        const run = event?.run;
+        if (!run || this.run !== run || run.completed || run.stopped ||
+            details.requestRole !== 'foreground' || !details.eventPresent) return;
+        const ctx = this.context(), s = this.viewState(ctx);
+        if (!s?.enabled || !s.forceInjection || event.metadata !== ctx.chatMetadata || event.owner !== s.owner) return;
         if (phase === 'start') {
             run.transportObserved = true; run.transportPending++;
             run.injected = true; run.requestStatus = 'present';
@@ -1336,6 +1325,8 @@ export class Director {
     }
     receive(messageId, type) {
         const ctx = this.context(), s = this.state(ctx), run = this.run;
+        // A non-streaming continuation is saved as one final replacement.
+        if (type === 'appendFinal' && ['continue', 'append'].includes(run?.type)) type = run.type;
         if (s?.enabled && (!run || run.completed) && (!type || ALLOWED.has(type))) {
             this.restoreTrack(Number(messageId), true);
             return;
@@ -1350,9 +1341,18 @@ export class Director {
         const processor = run.processor || (!run.overlapped && !staleStream ? ctx.streamingProcessor : null);
         if (processor?.isStopped || processor?.abortController?.signal.aborted) { this.trace('回复确认', 'skip', '流式生成已停止或取消，不消费事件。'); this.stop(true); return; }
         const m = ctx.chat[messageId];
+        if (floorMarker(m)?.interrupted && validFloor(m, run.ended)) markInterrupted(m, false);
         const c = s.cycles[run.cycleKey];
         const track = activeTrack(s);
         const id = Number(messageId);
+        const replay = REPLAY.has(run.type);
+        if (s.storyMode && id > 0 && id === ctx.chat.length - 1 && validFloor(m,run.ended))
+            this.story.confirmBranches(run,m);
+        if (replay && id > 0 && id === ctx.chat.length - 1 && validFloor(m, run.ended)
+            && (m.mes !== run.initialText || m.swipe_id !== run.initialSwipe)) {
+            this.discardReplayCandidates(s);
+            if (!run.cycleKey) this.save(ctx, s);
+        }
         if (run.repeat && run.repeat.id === id && run.injected && validFloor(m, true)) {
             if (!m.gen_finished && !run.ended) { run.deferredReply = {id, type, message:m}; return; }
             run.completed = true;
@@ -1373,7 +1373,6 @@ export class Director {
         }
         const linked = track && c && (c.storyId === track.id || c.majorId === track.id ||
             (c.progressionId === track.id && c.progressionStage === track.stageIndex));
-        const replay = REPLAY.has(run.type);
         const floorStart = c?.floorStart;
         const followsAnchor = Number.isInteger(floorStart) && id >= floorStart &&
             ctx.chat.slice(floorStart, id).every(row => row.is_system);
@@ -1416,12 +1415,7 @@ export class Director {
         if (!run.cycleKey) { this.clear(); this.busy = false; return; }
         if (!c || (c.event && !run.injected)) { this.trace('回复确认', 'warn', '缺少本轮事件记录，或事件没有执行注入；不消费事件。'); return; }
 
-        m.extra ||= {};
-        m.extra[KEY] = { ...(m.extra[KEY] || {}), cycleKey: run.cycleKey, confirmedFloor: !m.gen_finished && confirmedByEnd };
-        if (Array.isArray(m.swipe_info) && m.swipe_info[m.swipe_id]) {
-            m.swipe_info[m.swipe_id].extra ||= {};
-            m.swipe_info[m.swipe_id].extra[KEY] = { ...m.extra[KEY] };
-        }
+        bindReply(m, run.cycleKey, !m.gen_finished && confirmedByEnd);
         if (c.status !== 'consumed') {
             if (!replay) delete s.lastEventTurn;
             if (!s.storyMode && (!replay || c.event)) {
@@ -1447,7 +1441,7 @@ export class Director {
         }
         if (this.diagnosticRun) this.diagnosticRun.consumed = true;
         this.trace('主 AI 回复完成', 'success', c.event ? '收到完整回复，本轮事件已使用；这不代表模型一定遵循了事件。' : '收到完整回复，本轮没有事件。');
-        this.clear(); if (run.overlapped || run.ended) this.busy = false; this.save(ctx, s);
+        this.clear(); if (run.overlapped || run.ended) this.busy = false; this.save(ctx, s, { messages: true });
         this.prepareAfterReply(run);
     }
     prepareAfterReply(run) {
@@ -1550,12 +1544,20 @@ export class Director {
             this.trace('并发停止通知', 'skip', '停止通知无法确认属于主请求，不停止当前主回合；主请求自己的取消信号和用户停止按钮仍有效。'); return;
         }
         this.trace('生成停止', 'warn', '主生成被停止；清除当前注入，保留未成功使用的事件安排。');
+        const ctx = this.context(), s = this.state(ctx), track = activeTrack(s);
+        const run = this.run, tail = ctx.chat?.at(-1);
+        // Both hosts timestamp individual chunks. A retained partial reply is
+        // not a completed scene, even once the host drops the stream object.
+        if (run && !run.completed && !run.stopped && run.metadata === ctx.chatMetadata &&
+            tail && !tail.is_user && !tail.is_system && ctx.chat.length > 1 &&
+            (ctx.chat.length > run.initialLength || (REPLAY.has(run.type) && tail.mes !== run.initialText))) {
+            markInterrupted(tail, true);
+        }
         if (this.run) {
             this.run.stopped = true;
             const cycle = this.run.metadata?.[KEY]?.cycles?.[this.run.cycleKey];
             if (cycle) cycle.skipRecovery = true;
         }
-        const ctx = this.context(), s = this.state(ctx), track = activeTrack(s);
         if (track) {
             const floor = this.run?.metadata === ctx.chatMetadata ? s.cycles[this.run.cycleKey]?.floorStart : undefined;
             track.stoppedFloor = Math.max(track.nextFloor, floor ?? (ctx.chat.at(-1)?.is_user ? ctx.chat.length : ctx.chat.length - 1));
@@ -1575,17 +1577,24 @@ export class Director {
         this.changed();
         // No automatic API request merely from browsing between conversations.
     }
-    invalidate(reason, messageId) {
+    invalidate(reason, messageId, details) {
         const ctx = this.context(), s = this.state(ctx);
         if (!s?.enabled) return;
+        if (reason === 'swipe-delete') {
+            // The selected body can still be the deleted swipe here. Both hosts
+            // notify MESSAGE_SWIPED after the replacement has been applied.
+            this.story.deleteSwipe(ctx, s, messageId);
+            this.save(ctx, s, { hostSaving: true });
+            return;
+        }
         if (reason === 'edit') {
             const activeKey = this.run?.metadata === ctx.chatMetadata && !this.run.completed && !this.run.stopped;
             if (ctx.chat[messageId]?.is_user && !activeKey) {
-                const marker = ctx.chat[messageId].extra?.[KEY];
+                const marker = floorMarker(ctx.chat[messageId]);
                 if (marker?.anchorId) {
                     if (s.pendingEvent?.cycleKey === marker.anchorId) s.pendingEvent.cycleKey = null;
                     delete s.cycles[marker.anchorId]; delete marker.anchorId;
-                    this.save(ctx, s);
+                    this.save(ctx, s, { messages: true });
                 }
             }
             return;
@@ -1597,45 +1606,51 @@ export class Director {
             if (replaying) this.receive(messageId, this.run.type);
             else {
                 const wasOpen = !s.lastEventTurn.finished;
+                if (hasPoolReply(ctx) && validFloor(ctx.chat[messageId], true)) this.discardReplayCandidates(s);
                 if (this.replayTurn(ctx, s, ctx.chat[messageId], Number(messageId), false) && wasOpen && s.lastEventTurn.finished)
                     void this.refill();
             }
             return;
         }
+        let repairedMarkers = false;
         if (reason === 'delete' && !replaying) delete s.lastEventTurn;
         if (reason === 'delete' && t && !replaying) {
             const previous = t.floors;
             const keys = new Set(previous.map(f => f.key));
             const saved = new Map();
             for (let i = 0; i < ctx.chat.length; i++) {
-                const key = ctx.chat[i]?.extra?.[KEY]?.cycleKey;
+                const key = floorMarker(ctx.chat[i])?.cycleKey;
                 if (keys.delete(key)) saved.set(i, { id: i, key });
             }
-            const deleted = messageId == null ? NaN : Number(messageId);
+            const deleted = details?.deletedFromIndex ?? (messageId == null ? NaN : Number(messageId));
             if (Number.isInteger(deleted) && deleted >= 0 && deleted <= ctx.chat.length) {
                 for (const floor of previous) {
                     if (floor.id === deleted || !keys.has(floor.key)) continue;
                     const id = floor.id - Number(floor.id > deleted);
                     const message = ctx.chat[id];
-                    if (saved.has(id) || message?.extra?.[KEY]?.cycleKey || progressLength(message) < MIN_PROGRESS_LENGTH) continue;
+                    if (saved.has(id) || floorMarker(message)?.cycleKey || progressLength(message) < MIN_PROGRESS_LENGTH) continue;
                     saved.set(id, { id, key: floor.key });
-                    message.extra ||= {};
-                    message.extra[KEY] = { ...message.extra[KEY], cycleKey: floor.key };
+                    bindReply(message, floor.key);
+                    repairedMarkers = true;
                     keys.delete(floor.key);
                 }
             }
             t.floors = [...saved.values()].sort((a, b) => a.id - b.id);
             // Only reopen the deleted reply of the current stage, never a completed past stage.
             const lastUser = ctx.chat.findLast(m => m.is_user && !m.is_system);
-            const key = lastUser?.extra?.[KEY]?.anchorId;
+            const key = floorMarker(lastUser)?.anchorId;
             const cycle = s.cycles[key];
             if (keys.has(key) && cycle?.status === 'consumed' && cycle.event) {
                 cycle.status = 'pending'; cycle.skipRecovery = true;
             }
             t.turns = t.baseTurns + t.floors.length;
-            const knownDeletion = Number.isInteger(deleted) && deleted >= 0 && deleted <= ctx.chat.length;
-            if (knownDeletion && t.stoppedFloor != null && deleted < t.stoppedFloor) t.stoppedFloor--;
-            t.nextFloor = knownDeletion ? Math.max(0, t.nextFloor - Number(deleted < t.nextFloor)) : ctx.chat.length;
+            // The first argument is the new chat length, including for bulk
+            // truncation. Surviving bindings already carry their new positions.
+            t.nextFloor = t.floors.length ? t.floors.at(-1).id + 1 : Math.min(t.nextFloor, ctx.chat.length);
+            if (t.stoppedFloor != null) {
+                if (t.stoppedFloor >= ctx.chat.length) delete t.stoppedFloor;
+                else if (deleted >= 0 && deleted < t.stoppedFloor) t.stoppedFloor--;
+            }
             if (t === s.majorEvent) t.remaining = Math.max(1, t.duration - t.turns);
             if (t === s.progression) t.stageRemaining = Math.max(0, t.duration - t.turns);
         }
@@ -1645,13 +1660,14 @@ export class Director {
 
         this.cancelFill(); this.invalidatePool(s);
         const activeKey = this.run?.metadata === ctx.chatMetadata && !this.run.completed && !this.run.stopped ? this.run.cycleKey : null;
-        const live = new Set(ctx.chat.flatMap(m => [m.extra?.[KEY]?.anchorId, m.extra?.[KEY]?.cycleKey]).filter(Boolean));
+        const live = new Set(ctx.chat.flatMap(m => [floorMarker(m)?.anchorId, floorMarker(m)?.cycleKey]).filter(Boolean));
         for (const key of Object.keys(s.cycles)) if (!live.has(key) && key !== 'empty-chat' && key !== activeKey && key !== s.pendingEvent?.cycleKey) delete s.cycles[key];
         if (s.pendingEvent?.cycleKey && s.pendingEvent.cycleKey !== activeKey && !live.has(s.pendingEvent.cycleKey)) {
             delete s.cycles[s.pendingEvent.cycleKey];
             s.pendingEvent.cycleKey = null;
         }
-        if (!activeKey) this.clear(); this.save(ctx, s);
+        if (!activeKey) this.clear();
+        this.save(ctx, s, { messages: repairedMarkers });
         if (reason === 'swipe' && t && messageId != null && !this.run?.stopped) {
             if (replaying) this.receive(messageId, this.run.type);
             else this.restoreTrack(Number(messageId), true);
@@ -1743,6 +1759,7 @@ export class Director {
     perform(action) {
         const s = this.state();
         if (['roll', 'reroll', 'prepare-pool', 'regenerate-pool', 'generate'].includes(action)) {
+            if (!hasPoolReply(this.context())) throw new Error('请等待主 AI 在开场白后完成至少一条正文回复，再生成事件池。');
             const track = this.runningEvent(s);
             if (track) return this.replaceRunningEvent(this.context(), s, track);
         }
@@ -1756,7 +1773,7 @@ export class Director {
             default: return false;
         }
     }
-    // Pool refresh preserves the selected event until the player rolls again.
+    // Only replace the selected event after the new pool is ready.
     async regeneratePool() {
         const ctx = this.context(), s = this.state(ctx);
         const pending = s?.pendingEvent;

@@ -20,8 +20,8 @@ function refinementText(raw) {
     return cleaned;
 }
 
-function input(ctx, state, fullLatest) {
-    return JSON.stringify({ recent_story: reading(ctx, state, false, fullLatest).recent });
+function input(ctx, state, source) {
+    return JSON.stringify({ recent_story: reading(ctx, state, false, source.fullLatest, source.historyEnd).recent });
 }
 
 function awaitResult(task, signal) {
@@ -67,7 +67,7 @@ export class StoryRefinement {
             const current = d.context();
             if (d.disposed || current.chatMetadata !== owner) return false;
             const live = d.state(current);
-            return live?.semanticRefinement && live.owner === state.owner && !!live.storyMode === mode && input(current, live, source.fullLatest) === story;
+            return live?.semanticRefinement && live.owner === state.owner && !!live.storyMode === mode && input(current, live, source) === story;
         };
         if (!snapshot()) throw new GenerationError('context-changed', '近期剧情已变化，请重新生成');
         let entry = this.#entries.get(owner);

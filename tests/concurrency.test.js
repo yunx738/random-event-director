@@ -72,7 +72,9 @@ scenario('并发：上一回合的延迟结束通知不能清除下一回合注�
     const first = f.start(); f.emit('GENERATION_STARTED', 'quiet', {}, false); f.final(first); f.reply();
     f.ctx.chat.push({ is_user: true, mes: '第二天' });
     f.s.eventPool = parseEvents(JSON.stringify({ events: [{ title: '访客', content: '陌生访客走进旅馆。' }] }), 1, () => 'event-2');
+    f.s.eventPoolGenerationTurn = 1;
     const second = f.start();
+    assert.match(second, /陌生访客走进旅馆/);
     f.emit('GENERATION_ENDED', f.ctx.chat.length); f.emit('GENERATION_STOPPED');
     assert.equal(f.prompt, second); assert.equal(f.d.busy, true); assert.equal(f.d.run.stopped, false);
     f.final(second); f.reply(); assert.equal(f.s.recentEvent.id, 'event-2');

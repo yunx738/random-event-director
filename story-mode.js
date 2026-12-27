@@ -1,4 +1,5 @@
 import { episodeLength } from './major-events.js';
+import { reindexEndings } from './event-progress.js';
 import { checked } from './ai-output.js';
 import { rememberInspiration } from './inspiration.js';
 import { choose, KEY, poolPrompt } from './engine.js';
@@ -10,9 +11,80 @@ import { indexed, startIndex, splitBatches, nextBatch, acceptBatch, missingIds, 
 import { parseStoryJSON, storyMaterials, storyMessage, storyPromptKey, sameStoryWindow } from './story-worldbook.js';
 import { currentStoryTime, storyTime } from './story-time.js';
 import { linked, doupoMaterials, unlocked, progressKey } from './doupo.js';
+import { activeBranches, sectionsOf, semanticHits, storyPassages, visibleStoryText } from './story-sections.js';
+import { validateStoryVectors, prepareStoryVectors, rankStoryVectors } from './story-vectors.js';
+
+const vectorKey = 'random_event_director_vectors_v1';
+const vectorConfig = raw => ({ endpoint:String(raw?.endpoint || '').trim(), apiKey:String(raw?.apiKey || '').trim(),
+    model:String(raw?.model || '').trim() });
+export const readVectorConfig = ctx => vectorConfig(ctx.extensionSettings?.[vectorKey]);
+const usesPassages = s => s.storyVectorEnabled || s.storyIndex.materials.some(e => sectionsOf(e).segmented);
 
 export class StoryMode {
     constructor(director) { this.d = director; }
+    saveVectorConfig(raw) {
+        const d = this.d, ctx = d.context();
+        if (d.busy || d.fill || d.discussion?.chatTask) throw new Error('请等当前生成结束后保存向量连接。');
+        if (!ctx.extensionSettings) throw new Error('酒馆扩展设置不可用。');
+        const config = vectorConfig(raw);
+        validateStoryVectors(config);
+        ctx.extensionSettings[vectorKey] = config;
+        ctx.saveSettingsDebounced();
+        d.changed();
+    }
+    setVectorMode(enabled) {
+        const d = this.d, ctx = d.context(), s = d.state(ctx);
+        if (!s?.storyMode || linked(ctx,s)) throw new Error('请在普通黄昏聊天中切换世界书定位。');
+        if (d.busy || d.fill || d.discussion?.chatTask) throw new Error('请等当前生成结束后切换世界书定位。');
+        if (enabled) validateStoryVectors(readVectorConfig(ctx));
+        if (Boolean(s.storyVectorEnabled) === enabled) return;
+        s.storyVectorEnabled = enabled;
+        this.resetMaterials(s);
+        d.save(ctx,s);
+    }
+    async vectors(ctx, s, index, signal, query, task) {
+        if (!s.storyVectorEnabled) return;
+        try {
+            const config = readVectorConfig(ctx);
+            const passages = storyPassages(index.materials);
+            if (!passages.length) return;
+            const update = (done,total) => {
+                if (!task || signal.aborted) return;
+                task.vectorProgress = {done,total};
+                this.d.changed();
+            };
+            if (query === undefined) {
+                await prepareStoryVectors(config,passages,signal,update);
+                this.d.trace('向量索引','success','已准备世界书分片。',{entries:passages.length},s.owner,'');
+            } else {
+                const ranking = await rankStoryVectors(config,passages,query,signal,update);
+                return semanticHits(passages,ranking);
+            }
+        } catch {
+            signal?.throwIfAborted();
+            this.d.trace('向量定位','warn','向量服务不可用，本次使用本地定位。请检查连接、模型及跨域设置。',{},s.owner,'');
+        } finally {
+            if (task) delete task.vectorProgress;
+        }
+    }
+    // Keep only matching passage identities, for the exact reply that used
+    // them. Never persist a main request, expand EJS or rerun host hooks.
+    pendingBranches = new WeakMap();
+    confirmedBranches = new WeakMap();
+    observeBranches(run, index, payload) {
+        const active = activeBranches(index,payload);
+        if (active) this.pendingBranches.set(run,{index,active});
+    }
+    confirmBranches(run, message) {
+        const hit = this.pendingBranches.get(run);
+        if (hit) this.confirmedBranches.set(hit.index,{active:hit.active, message, text:message.mes, swipe:message.swipe_id});
+    }
+    branches(ctx, index) {
+        const hit = this.confirmedBranches.get(index);
+        if (!hit) return;
+        const latest = ctx.chat.findLast(m => m && !m.is_user && !m.is_system);
+        if (latest === hit.message && latest.mes === hit.text && latest.swipe_id === hit.swipe) return hit.active;
+    }
     current(ctx, s, epoch, signal, allowPaused = false) {
         const d = this.d;
         return !d.disposed && !signal.aborted && d.epoch === epoch && d.context().chatMetadata === ctx.chatMetadata
@@ -54,10 +126,13 @@ export class StoryMode {
         const missing = new Set(missingIds(job));
         if (missing.size) {
             const groups = splitBatches(job.entries.filter(e => missing.has(e.i)), headerSize);
-            for (const ids of groups) if (!await step(ids, false, true)) return false;
+            for (let i = 0; i < groups.length; i++)
+                if (!await step(nextBatch(job,headers,groups,i), false, true)) return false;
         }
         if (!current()) return false;
         const index = finishIndex(job);
+        await this.vectors(ctx,s,index,signal,undefined,task);
+        if (!current() || s.storyDraft !== job) return false;
         s.storyIndex = index;
         delete s.storyDraft;
         s.storyDate = ''; this.resetMaterials(s);
@@ -80,7 +155,7 @@ export class StoryMode {
         d.save(ctx,s);
         return true;
     }
-    async materials(ctx, s, signal, suppliedPrompt = '', plan = null, previewAttempted = false) {
+    async materials(ctx, s, signal, suppliedPrompt = '', plan = null) {
         if (linked(ctx,s)) {
             const m = await doupoMaterials(ctx,s,signal);
             return {role:'user',content:JSON.stringify({斗破设定:m.setting,说明:'资料可能描述其他时期。结合本局正文，只使用当前成立的设定。'})};
@@ -92,24 +167,21 @@ export class StoryMode {
         const time = currentStoryTime(ctx);
         const dated = storyMaterials(entries, time);
         const recent = (plan || reading(ctx, s)).recent.map(m => m.text).join('\n');
-        let prompt = suppliedPrompt;
-        if (!dated.length && !prompt && !previewAttempted) {
-            try {
-                prompt = await this.d.previewMainPrompt(ctx, s, signal);
-            } catch (error) {
-                signal?.throwIfAborted();
-                if (this.d.disposed ||
-                    this.d.context().chatMetadata !== ctx.chatMetadata) throw error;
-                this.d.trace('剧情定位回退', 'warn', '提示词预览不可用，使用近期正文与世界书通用设定。', { reason: error.reason || 'preview' }, s.owner, '');
-            }
-        }
+        // The host preview is assembled once in sceneReference, shared with
+        // the final request. An empty preview is a valid local-only fallback.
+        const prompt = visibleStoryText(suppliedPrompt);
+        const query = visibleStoryText(recent.slice(-1500));
+        const semantic = query.trim() ? await this.vectors(ctx,s,index,signal,query,
+            this.d.fill?.controller.signal === signal ? this.d.fill : null) : undefined;
         signal?.throwIfAborted();
-        const message = storyMessage(entries, index, time, dated, prompt, recent);
+        const message = storyMessage(entries, index, time, dated, prompt, recent, [], semantic, this.branches(ctx,index));
         const data = JSON.parse(message.content);
         s.storyDate = time?.text || '';
-        s.storyReferenceKey = dated.length ? 'date:' + time.text
+        const passages = usesPassages(s);
+        s.storyReferenceKey = passages ? 'passages:' + storyPromptKey(JSON.stringify([s.storyDate.slice(0,10),data.current_chapter,data.worldbook])) : dated.length ? 'date:' + time.text
             : data.positioning_source + ':' + s.storyDate + ':' + storyPromptKey(prompt || recent);
         s.storyReferenceLabel = dated.length ? time.text : prompt ? '当前提示词剧情' : '近期正文与通用设定';
+        if (passages) s.storyReferenceLabel += semantic?.size ? ' · 向量辅助' : ' · 本地定位';
         this.d.trace('剧情资料读取', 'success', '本次定位依据：' + s.storyReferenceLabel,
             { storyTime: s.storyDate || null, storyTimeSource: time?.floor, source: data.positioning_source, totalEntries: entries.length,
                 selectedEntries: data.worldbook.length, characters: message.content.length }, s.owner, '');
@@ -121,9 +193,30 @@ export class StoryMode {
         if (!Array.isArray(data.worldbook)) return message;
         const normalize = text => text.trim().replace(/\s+/g, ' ');
         const context = normalize(reference);
+        const compact = context.replace(/\s/g,'');
         let removed = 0;
         for (const entry of data.worldbook) {
             if (typeof entry.content !== 'string') continue;
+            // Preview may include the active chapter but omit the book's
+            // introduction. Reuse matching passages independently.
+            if (entry.source_ranges?.length) {
+                const source = state.storyIndex?.materials.find(e => e.i === entry.id);
+                if (source) {
+                    const offsets = new Set(entry.source_ranges.map(([start]) => start));
+                    const parts = sectionsOf(source).parts.filter(p => offsets.has(p.start));
+                    if (parts.length && parts.map(p => p.text).join('\n') === entry.content) {
+                        const keep = parts.filter(p => {
+                            const text = p.text.replace(/\s+/g,'');
+                            if (text.length < 24 || !compact.includes(text)) return true;
+                            removed += p.text.length;
+                            return false;
+                        });
+                        if (keep.length) entry.content = keep.map(p => p.text).join('\n');
+                        else delete entry.content;
+                        continue;
+                    }
+                }
+            }
             const content = normalize(entry.content);
             if (content.length < 24 || !context.includes(content)) continue;
             removed += entry.content.length;
@@ -163,7 +256,7 @@ export class StoryMode {
         const time = currentStoryTime(ctx);
         const poolTime = storyTime(s.storyPoolDate || s.storyPoolReferenceKey?.slice(5));
         if (!collab && !replace && !rebuild && time && poolTime && s.storyPoolReferenceKey?.startsWith('date:') &&
-            s.poolGenerated && s.eventPool.length && indexed(s.storyIndex) && sameStoryWindow(s.storyIndex.materials, poolTime, time)) {
+            s.poolGenerated && s.eventPool.length && indexed(s.storyIndex) && !usesPassages(s) && sameStoryWindow(s.storyIndex.materials, poolTime, time)) {
             d.trace('剧情事件池复用', 'info', '适用剧情资料未变化，继续使用已有候选。', { count: s.eventPool.length }, s.owner, '');
             return !shouldSelect || this.select(ctx, s, reroll);
         }
@@ -315,7 +408,7 @@ export class StoryMode {
         const rows = [];
         for (const [floor, message] of ctx.chat.entries()) {
             const marker = message?.extra?.[KEY], row = marker?.storyHistory;
-            if (!row?.id || message.is_user || message.is_system) continue;
+            if (!row?.id || message.is_user) continue;
             const { id, title, core, source, status } = row;
             rows.push({ id, title, core, source, status, floor, key: marker.cycleKey, swipe: message.swipe_id });
         }
@@ -344,6 +437,20 @@ export class StoryMode {
         const row = this.history(ctx, s).findLast(item => item.id === episode.id && !item.hidden);
         if (row) row.status = status;
     }
+    deleteSwipe(ctx, s, { messageId, swipeId, newSwipeId }) {
+        const message = ctx.chat[messageId];
+        if (!message || !Number.isInteger(swipeId) || !Number.isInteger(newSwipeId)) return;
+        reindexEndings(message, swipeId, newSwipeId);
+        if (!s.eventHistory?.length) return;
+        s.eventHistory = s.eventHistory.filter(row => {
+            if (row.floor !== messageId) return true;
+            const page = row.swipe ?? 0;
+            if (page === swipeId) return false;
+            row.swipe = page > swipeId ? page - 1 : page;
+            row.hidden = row.swipe !== newSwipeId;
+            return true;
+        });
+    }
     reconcileHistory(ctx, s, reason, id) {
         if (!s.eventHistory?.length) return;
         if (reason === 'swipe') {
@@ -353,18 +460,21 @@ export class StoryMode {
             }
             return;
         }
-        // Native deletion events carry the new length, not the removed index.
+        // Hidden replies remain real floors. Track their own keys, including
+        // unselected versions, instead of assuming is_system means deleted.
         const positions = new Map();
         for (const [floor, message] of ctx.chat.entries()) {
-            const key = message.extra?.[KEY]?.cycleKey;
-            if (key) positions.set(key, floor);
+            if (message.is_user) continue;
+            for (const version of [message, ...(message.swipe_info || [])]) {
+                const key = version?.extra?.[KEY]?.cycleKey;
+                if (key) positions.set(key, floor);
+            }
         }
         s.eventHistory = s.eventHistory.filter(row => {
-            if (positions.has(row.key)) row.floor = positions.get(row.key);
-            const message = ctx.chat[row.floor];
-            if (!message || message.is_user || message.is_system) return false;
-            const key = message.extra?.[KEY]?.cycleKey;
-            return !key || !row.key || key === row.key;
+            if (!row.key) return ctx.chat[row.floor]?.extra?.[KEY]?.storyHistory?.id === row.id;
+            if (!positions.has(row.key)) return false;
+            row.floor = positions.get(row.key);
+            return true;
         });
     }
     historyMessage(ctx, s) {
