@@ -524,12 +524,11 @@
 #random_event_director_panel [data-role="lorecodex-settings"] .red-index-summary strong {
     color: var(--accent, #dfd1ab);
 }
+#random_event_director_panel [data-role="lorecodex-settings"] .red-index-summary .red-actions {
+    grid-column: 1 / -1;
+}
 #random_event_director_panel [data-role="lorecodex-settings"] .red-field-label {
     font-size: .92em; color: var(--red-muted);
-}
-#random_event_director_panel [data-role="lorecodex-settings"] > .red-settings-content > .red-help-content {
-    border-left-color: color-mix(in srgb, var(--accent, #dfd1ab) 45%, transparent);
-    display: grid; gap: 10px; justify-items: start;
 }
 #red_story_intro .red-index-progress[hidden],
 #random_event_director_panel .red-index-progress[hidden],
@@ -1195,6 +1194,24 @@ dialog.red-replace-event button:is(:hover,:focus-visible) { background:#ffffff18
 }
 #red_director_window #random_event_director_panel .red-segments button[aria-pressed=true] {
     color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);
+}
+#red_director_window #random_event_director_panel [data-role="lorecodex-settings"] .red-segments {
+    border:1px solid color-mix(in srgb,var(--accent,#dfd1ab) 18%,transparent);
+}
+#red_director_window #random_event_director_panel [data-role="lorecodex-settings"] .red-segments button {
+    border:1px solid transparent;font-weight:500;
+    transition:color .18s ease,background-color .18s ease,border-color .18s ease;
+}
+#red_director_window #random_event_director_panel [data-role="lorecodex-settings"] .red-segments button[aria-pressed="true"] {
+    color:var(--accent,#dfd1ab);font-weight:600;
+    border-color:color-mix(in srgb,var(--accent,#dfd1ab) 58%,transparent);
+    background:color-mix(in srgb,var(--accent,#dfd1ab) 22%,transparent);
+    box-shadow:inset 0 1px 0 color-mix(in srgb,var(--accent,#dfd1ab) 24%,transparent);
+}
+#red_director_window[data-appearance="simple"] #random_event_director_panel [data-role="lorecodex-settings"] .red-segments button[aria-pressed="true"] {
+    border-color:color-mix(in srgb,var(--accent,#cfc29d) 65%,transparent);
+    background:color-mix(in srgb,var(--accent,#cfc29d) 20%,transparent);
+    box-shadow:none;
 }
 #red_director_window #random_event_director_panel .red-category {padding:10px 12px;background:#0002;border:1px solid #ffffff19;border-radius:10px;margin:8px 0}
 #red_director_window .red-category>summary {color:var(--accent);cursor:pointer}

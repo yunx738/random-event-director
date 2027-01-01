@@ -1197,3 +1197,255 @@ test('qa-verifier 回归: 字符串型 recentContext 提取人物/未来轨迹�
     );
     assert.ok(msgs[8].content.includes('"scene":{"time":"","location":"","characters":[],"stage":""}'));
 });
+
+test('实机回归: 真实 Director + LoreCodexMode + mountLorecodexUI 零 mock 联调、自动章节预热与 resyncCursorFromRecent', async () => {
+    const prevLC = globalThis.LoreCodexAPI;
+    let bindingOrder = 3;
+    const overviewCalls = [];
+    globalThis.LoreCodexAPI = {
+        apiVersion: 2,
+        capabilities: { supportsStructuredTimeline: true, supportsCorpusMeta: true, supportsLoreWindow: true, supportsStrictSpoilerGate: true },
+        getBindingState: () => ({
+            enabled: true,
+            localMode: true,
+            activeCorpusId: 'oregairu',
+            activeCorpusName: '果然我的青春恋爱喜剧搞错了',
+            effectiveMaxOrder: bindingOrder,
+            lookaheadSteps: 4,
+        }),
+        listCorpora: async () => [
+            { id: 'oregairu', name: '果然我的青春恋爱喜剧搞错了', maxOrderAvailable: 5, defaultMaxOrder: 3, orderLabel: '章节进度' },
+        ],
+        executeBookTool: async (tool, _args, opts) => {
+            if (tool === 'lore_get_overview') {
+                overviewCalls.push(opts);
+                return {
+                    ok: true,
+                    corpusName: '果然我的青春恋爱喜剧搞错了',
+                    unlockedArcs: [
+                        { arc_id: 'a1', order: 1, title: '侍奉部的开端' },
+                        { arc_id: 'a2', order: 2, title: '网球场风波' },
+                        { arc_id: 'a3', order: 3, title: '午休的屋顶' },
+                    ],
+                    upcomingArcs: [
+                        { arc_id: 'a4', order: 4, title: '合宿前夜' },
+                        { arc_id: 'a5', order: 5, title: '林间小屋' },
+                    ],
+                };
+            }
+            return { ok: true, hits: [] };
+        },
+    };
+
+    try {
+        const ctx = {
+            characterId: 0,
+            name2: '雪之下雪乃',
+            characters: [{ avatar: 'oregairu.png', name: '雪之下雪乃', data: { character_book: { entries: [{ uid: 1 }] } } }],
+            chatId: 'LC-UI-REAL',
+            chatMetadata: {},
+            extensionSettings: {
+                [DEFAULT_SETTINGS_KEY]: {
+                    setupVersion: 1,
+                    headerPreset: nativeHeaderReference('典籍实机预设'),
+                    injectionMode: 'system',
+                    targetCount: 6,
+                },
+            },
+            chat: [{ is_user: false, mes: '开场。', gen_finished: 'done' }],
+        };
+
+        const d = new Director({
+            context: () => ctx,
+            request: async () => '{}',
+            inject: () => {},
+            persist: () => {},
+            log: () => {},
+            rng: () => 0,
+            makeId: (() => { let i = 0; return () => `lc_id_${++i}`; })(),
+            now: () => 200000,
+            defer: () => {},
+        });
+
+        const makeEl = (tag = 'div', attrs = {}) => {
+            const el = {
+                tagName: tag.toUpperCase(),
+                attrs: { ...attrs },
+                dataset: {},
+                children: [],
+                hidden: Object.hasOwn(attrs, 'hidden'),
+                disabled: false,
+                value: attrs.value ?? '',
+                selected: false,
+                textContent: '',
+                innerHTML: '',
+                handlers: new Map(),
+                getAttribute(k) { return this.attrs[k] ?? null; },
+                setAttribute(k, v) { this.attrs[k] = String(v); },
+                addEventListener(type, fn) {
+                    if (!this.handlers.has(type)) this.handlers.set(type, []);
+                    this.handlers.get(type).push(fn);
+                },
+                removeEventListener(type, fn) {
+                    this.handlers.set(type, (this.handlers.get(type) || []).filter(x => x !== fn));
+                },
+                replaceChildren(...nodes) { this.children = [...nodes]; },
+                append(...nodes) { this.children.push(...nodes); },
+                querySelector() { return makeEl('div'); },
+                querySelectorAll() { return []; },
+                closest(sel) {
+                    const m = sel.match(/^\[([a-zA-Z0-9-]+)(?:="([^"]*)")?\]$/);
+                    if (m && Object.hasOwn(this.attrs, m[1]) && (m[2] === undefined || this.attrs[m[1]] === m[2])) return this;
+                    return null;
+                },
+            };
+            for (const [k, v] of Object.entries(attrs)) {
+                if (k.startsWith('data-')) {
+                    const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                    el.dataset[camel] = v;
+                }
+            }
+            return el;
+        };
+
+        const bookTitleEl = makeEl('strong', { 'data-lorecodex': 'book-title' });
+        const anchorStatusEl = makeEl('span', { 'data-lorecodex': 'anchor-status' });
+        const phaseNoteEl = makeEl('small', { 'data-lorecodex': 'phase-note', hidden: '' });
+        const calibrateStatusEl = makeEl('p', { 'data-lorecodex': 'calibrate-status' });
+        const cursorSelectEl = makeEl('select', { 'data-lorecodex-field': 'canonCursor' });
+        const baselineOrderSelectEl = makeEl('select', { 'data-lorecodex-field': 'baselineOrder' });
+        const baselineModeSelectEl = makeEl('select', { 'data-lorecodex-field': 'baselineMode' });
+        const paceSelectEl = makeEl('select', { 'data-lorecodex-field': 'interludePace' });
+        const syncBtn = makeEl('button', { 'data-lorecodex-action': 'sync' });
+        const endBtn = makeEl('button', { 'data-lorecodex-action': 'end', hidden: '' });
+        const resyncBtn = makeEl('button', { 'data-lorecodex-action': 'resync-cursor' });
+        const clearDivBtn = makeEl('button', { 'data-lorecodex-action': 'clear-divergence', hidden: '' });
+        const segments = ['canon', 'semi', 'sandbox'].map(m => makeEl('button', { 'data-lorecodex-submode': m }));
+
+        const elMap = new Map([
+            ['[data-lorecodex="book-title"]', bookTitleEl],
+            ['[data-lorecodex="anchor-status"]', anchorStatusEl],
+            ['[data-lorecodex="phase-note"]', phaseNoteEl],
+            ['[data-lorecodex="calibrate-status"]', calibrateStatusEl],
+            ['[data-lorecodex-field="canonCursor"]', cursorSelectEl],
+            ['[data-lorecodex-field="baselineOrder"]', baselineOrderSelectEl],
+            ['[data-lorecodex-field="baselineMode"]', baselineModeSelectEl],
+            ['[data-lorecodex-field="interludePace"]', paceSelectEl],
+            ['[data-lorecodex-action="sync"]', syncBtn],
+            ['[data-lorecodex-action="end"]', endBtn],
+            ['[data-lorecodex-action="resync-cursor"]', resyncBtn],
+            ['[data-lorecodex-action="clear-divergence"]', clearDivBtn],
+        ]);
+        const winListeners = new Map();
+        const fakeDoc = {
+            defaultView: {
+                addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn); },
+                removeEventListener(type, fn) { winListeners.set(type, (winListeners.get(type) || []).filter(x => x !== fn)); },
+            },
+            createElement: tag => makeEl(tag),
+            activeElement: null,
+        };
+        const host = makeEl('section', { 'data-role': 'lorecodex-settings' });
+        host.ownerDocument = fakeDoc;
+        host.querySelector = sel => elMap.get(sel) || makeEl('div');
+        host.querySelectorAll = sel => (sel === '[data-lorecodex-submode]' ? segments : []);
+
+        const ui = mountLorecodexUI(host, d, () => ctx);
+        // Single unified card: no duplicate empty-guide or second sync button
+        assert.ok(!host.innerHTML.includes('empty-guide'));
+        assert.equal((host.innerHTML.match(/data-lorecodex-action="sync"/g) || []).length, 1);
+
+        // Switch into lorecodex via real Director.applyPlay('lorecodex') (zero manual sync clicks)
+        d.applyPlay('lorecodex');
+        ui.refresh(d.viewState(), d.settingsState());
+
+        // Wait for non-blocking auto-sync & lore_get_overview prewarm to settle
+        await new Promise(r => setTimeout(r, 20));
+        ui.refresh(d.viewState(), d.settingsState());
+
+        // Assert real getStatusView() top-level contract
+        const view = d.lorecodex.getStatusView(ctx, d.viewState());
+        assert.equal(view.tier, 2);
+        assert.equal(view.status, 'ready');
+        assert.equal(view.optedOut, false);
+        assert.equal(view.bound, true);
+        assert.equal(view.hasEmbeddedWB, true);
+        assert.ok(view.anchorLabel.includes('第 3 章'));
+        assert.equal(['missing', 'unbound', 'opted_out'].includes(view.status), false);
+
+        // Assert UI rendered real book title (NOT "未检测到外置书库") and prewarmed chapter dropdown
+        assert.equal(bookTitleEl.textContent, '《果然我的青春恋爱喜剧搞错了》');
+        assert.ok(!bookTitleEl.textContent.includes('未检测到'));
+        assert.ok(anchorStatusEl.textContent.includes('第 3 章'));
+        assert.equal(endBtn.hidden, true);
+        assert.ok(overviewCalls.length >= 1);
+        assert.ok(cursorSelectEl.children.some(opt => opt.textContent.includes('第 3 章 · 午休的屋顶')));
+        assert.ok(cursorSelectEl.children.some(opt => opt.textContent.includes('第 5 章 · 林间小屋')));
+
+        // Click resync-cursor after binding order updates to 5 -> invokes real resyncCursorFromRecent()
+        bindingOrder = 5;
+        assert.equal(resyncBtn.disabled, false);
+        for (const h of host.handlers.get('click') || []) {
+            await h({ target: resyncBtn, preventDefault() {} });
+        }
+        assert.equal(d.viewState().lorecodexState.canonCursorOrder, 5);
+        assert.ok(anchorStatusEl.textContent.includes('第 5 章'));
+        assert.ok(calibrateStatusEl.textContent.includes('第 5 章'));
+
+        ui.dispose();
+    } finally {
+        if (prevLC === undefined) delete globalThis.LoreCodexAPI;
+        else globalThis.LoreCodexAPI = prevLC;
+    }
+});
+
+test('probeLoreCodex 加固: 多窗口/frame 穿透（忽略跨域异常）与 extensionSettings.st_tree_lore 回退', () => {
+    const apiV2 = {
+        apiVersion: 2,
+        executeBookTool: async () => ({ ok: true }),
+        getBindingState: () => ({ activeCorpusId: '', activeCorpusName: '' }),
+    };
+    const crossOriginFrame = {};
+    Object.defineProperty(crossOriginFrame, 'LoreCodexAPI', {
+        get() { throw new Error('SecurityError: blocked cross-origin frame'); },
+    });
+    const hostWithParentAndFrames = {
+        frames: [crossOriginFrame, { LoreCodexAPI: apiV2 }],
+        Luker: {
+            getContext: () => ({
+                name2: '雪之下雪乃',
+                extensionSettings: {
+                    st_tree_lore: {
+                        corpus: '__none__',
+                        charBindings: { '雪之下雪乃': { corpus: 'oregairu' } },
+                    },
+                },
+            }),
+        },
+    };
+    const p1 = probeLoreCodex(hostWithParentAndFrames);
+    assert.equal(p1.tier, 'v2');
+    assert.equal(p1.ok, true);
+    assert.equal(p1.corpusId, 'oregairu');
+
+    const parentHost = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            executeBookTool: async () => ({ ok: true }),
+            getBindingState: () => ({ activeCorpusId: '', activeCorpusName: '' }),
+        },
+    };
+    const childIframe = {
+        parent: parentHost,
+        Luker: {
+            getContext: () => ({
+                name2: '比企谷八幡',
+                extensionSettings: { st_tree_lore: { corpus: 'spring_story' } },
+            }),
+        },
+    };
+    const p2 = probeLoreCodex(childIframe);
+    assert.equal(p2.tier, 'v2');
+    assert.equal(p2.corpusId, 'spring_story');
+});
+

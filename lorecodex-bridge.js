@@ -39,12 +39,22 @@ function candidateHosts(host = globalThis) {
         out.push(h);
     };
     push(host);
-    if (host === globalThis) {
-        try { if (typeof window !== 'undefined') push(window); } catch {}
-        try { if (typeof window !== 'undefined' && window.parent && window.parent !== window) push(window.parent); } catch {}
-    } else {
-        try { if (host?.window) push(host.window); } catch {}
-        try { if (host?.parent && host.parent !== host) push(host.parent); } catch {}
+    push(globalThis);
+    try { if (typeof window !== 'undefined') push(window); } catch {}
+    for (let i = 0; i < out.length; i++) {
+        const w = out[i];
+        try { if (w?.window) push(w.window); } catch {}
+        try { if (w?.parent) push(w.parent); } catch {}
+        try { if (w?.top) push(w.top); } catch {}
+        try {
+            const frames = w?.frames;
+            const len = Number(frames?.length);
+            if (Number.isInteger(len) && len > 0 && len <= 64) {
+                for (let j = 0; j < len; j++) {
+                    try { push(frames[j]); } catch {}
+                }
+            }
+        } catch {}
     }
     return out;
 }
@@ -139,7 +149,11 @@ export function probeLoreCodex(host = globalThis) {
         }
     }
 
-    const configuredCorpus = safeStr(ctx?.extensionSettings?.st_tree_lore?.corpus);
+    const stTreeSettings = safeObj(ctx?.extensionSettings?.st_tree_lore);
+    const charName = safeStr(ctx?.name2 || ctx?.characters?.[ctx?.characterId]?.name);
+    const charBinding = charName ? stTreeSettings.charBindings?.[charName] : null;
+    const charBoundCorpus = safeStr(typeof charBinding === 'string' ? charBinding : charBinding?.corpus);
+    const configuredCorpus = charBoundCorpus || safeStr(stTreeSettings.corpus);
     if (configuredCorpus === '__none__') {
         return {
             tier: 'opted_out',
@@ -161,8 +175,8 @@ export function probeLoreCodex(host = globalThis) {
         } catch {
             binding = null;
         }
-        const activeCorpusId = safeStr(binding?.activeCorpusId);
-        if (activeCorpusId === '__none__') {
+        const rawActiveCorpusId = safeStr(binding?.activeCorpusId);
+        if (rawActiveCorpusId === '__none__') {
             return {
                 tier: 'opted_out',
                 ok: false,
@@ -175,6 +189,7 @@ export function probeLoreCodex(host = globalThis) {
                 reason: '已在书库插件中停用绑定，请先选择或绑定一部典籍书库。',
             };
         }
+        const activeCorpusId = rawActiveCorpusId || configuredCorpus;
         const rawCaps = safeObj(api.capabilities);
         const capabilities = {
             ...rawCaps,
@@ -517,6 +532,30 @@ function buildCompactBrief(scene) {
     return safeStr(scene?.summary).slice(0, 220);
 }
 
+export function extractOverviewChapters(overviewRaw) {
+    const overview = safeObj(overviewRaw);
+    const allArcs = [
+        ...safeArr(overview.unlockedArcs),
+        ...safeArr(overview.upcomingArcs),
+    ];
+    const loreArcs = safeArr(overview.loreArcs).length
+        ? safeArr(overview.loreArcs)
+        : allArcs.filter(isLoreArcCompat);
+    const storyArcs = allArcs
+        .filter(a => a && !isLoreArcCompat(a))
+        .sort((a, b) => (numOrNull(a.order) ?? -1) - (numOrNull(b.order) ?? -1));
+    const chapters = storyArcs.map(a => ({
+        order: numOrNull(a.order),
+        title: safeStr(a.title || a.arc_id),
+        arcId: safeStr(a.arc_id),
+    }));
+    const maxCorpusOrder = chapters.reduce(
+        (acc, ch) => (ch.order !== null && (acc === null || ch.order > acc) ? ch.order : acc),
+        null,
+    );
+    return { allArcs, loreArcs, storyArcs, chapters, maxCorpusOrder };
+}
+
 export async function sampleWindow({
     host = globalThis,
     ctx = null,
@@ -617,23 +656,7 @@ export async function sampleWindow({
     const worldPremise = safeStr(corpusMeta.worldPremise || planMeta.worldPremise);
     const toneRoutingHints = safeStr(corpusMeta.toneRoutingHints || planMeta.toneRoutingHints);
 
-    const allArcs = [
-        ...safeArr(overview.unlockedArcs),
-        ...safeArr(overview.upcomingArcs),
-    ];
-    const loreArcs = safeArr(overview.loreArcs).length
-        ? safeArr(overview.loreArcs)
-        : allArcs.filter(isLoreArcCompat);
-    const storyArcs = allArcs
-        .filter(a => a && !isLoreArcCompat(a))
-        .sort((a, b) => (numOrNull(a.order) ?? -1) - (numOrNull(b.order) ?? -1));
-
-    const chapters = storyArcs.map(a => ({
-        order: numOrNull(a.order),
-        title: safeStr(a.title || a.arc_id),
-        arcId: safeStr(a.arc_id),
-    }));
-    const maxCorpusOrder = chapters.reduce((acc, ch) => (ch.order !== null && (acc === null || ch.order > acc) ? ch.order : acc), null);
+    const { loreArcs, storyArcs, chapters, maxCorpusOrder } = extractOverviewChapters(overview);
 
     // Check tone_tags fallback
     const hasToneTags = storyArcs.some(a => safeArr(a.tone_tags).length > 0);

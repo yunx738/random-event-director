@@ -1,4 +1,4 @@
-import { probeLoreCodex, listAvailableCorpora, sampleWindow, dedupeCrossSource, askLibrarianGuarded } from './lorecodex-bridge.js';
+import { probeLoreCodex, listAvailableCorpora, extractOverviewChapters, sampleWindow, dedupeCrossSource, askLibrarianGuarded } from './lorecodex-bridge.js';
 import {
     calibrateScale, detectNarrativePhase, assignSlotMotifs, validateLoreCodexEvent,
     lorecodexPrompt, lorecodexDirectorReminder, buildPoolMessages,
@@ -126,6 +126,8 @@ export class LoreCodexMode {
         this._cachedMaxOrder = new Map();
         this._cachedArcTitles = new Map();
         this._cachedCorpora = null;
+        this._syncInFlight = null;
+        this._autoSyncedKeys = new Set();
         this._lastTurnNodeDeltas = [];
         this._lastTurnDivAddedIds = [];
     }
@@ -281,7 +283,87 @@ export class LoreCodexMode {
         };
     }
 
+    async _prewarmOverview(targetCtx, targetState, probe, activeCorpusId, { manual = false } = {}) {
+        if (!activeCorpusId || probe?.tier !== 'v2' || typeof probe.api?.executeBookTool !== 'function') return false;
+        const cached = this._cachedChapters.get(activeCorpusId) || [];
+        if (!manual && cached.length) return false;
+        const st = this.ensureState(targetCtx, targetState);
+        let overview = null;
+        try {
+            overview = await probe.api.executeBookTool('lore_get_overview', {}, {
+                corpusId: activeCorpusId,
+                maxOrder: st.canonCursorOrder ?? probe.binding?.effectiveMaxOrder ?? null,
+                lookaheadSteps: 0,
+                ctx: targetCtx,
+            });
+        } catch {
+            return false;
+        }
+        if (!overview || typeof overview !== 'object') return false;
+        const { chapters, maxCorpusOrder } = extractOverviewChapters(overview);
+        let changed = false;
+        if (chapters.length) {
+            this._cachedChapters.set(activeCorpusId, chapters);
+            for (const ch of chapters) {
+                if (ch?.arcId && ch?.title) this._cachedArcTitles.set(ch.arcId, ch.title);
+            }
+            changed = true;
+        }
+        if (maxCorpusOrder !== null) {
+            this._cachedMaxOrder.set(activeCorpusId, maxCorpusOrder);
+            changed = true;
+        }
+        if (typeof overview.corpusName === 'string' && overview.corpusName.trim() && (!st.corpusName || st.corpusName === activeCorpusId)) {
+            st.corpusName = overview.corpusName.trim();
+            changed = true;
+        }
+        if (st.canonCursorOrder === null && maxCorpusOrder !== null) {
+            st.canonCursorOrder = maxCorpusOrder;
+            st.cursorSource = 'init_sync';
+            if (targetState.lorecodexSubMode === 'sandbox' && targetState.lorecodexBaselineOrder == null) {
+                targetState.lorecodexBaselineOrder = st.canonCursorOrder;
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    maybeAutoSync(ctx, s) {
+        const d = this.d;
+        const targetCtx = ctx || d.context();
+        const targetState = s || d.viewState(targetCtx);
+        if (!targetState?.lorecodexMode || d.disposed) return null;
+        const probe = probeLoreCodex(safeHost());
+        if (probe.tier !== 'v2') return null;
+        const st = this.ensureState(targetCtx, targetState);
+        const corpusId = st.corpusId || probe.corpusId || '';
+        const chapters = corpusId ? (this._cachedChapters.get(corpusId) || []) : [];
+        if (st.corpusId && chapters.length) return null;
+        const key = `${targetState.owner || 'default'}|${corpusId || 'none'}`;
+        if (this._syncInFlight) return this._syncInFlight;
+        if (this._autoSyncedKeys.has(key)) return null;
+        this._autoSyncedKeys.add(key);
+        const task = this.syncBinding(targetCtx, targetState, { manual: false })
+            .catch(() => null)
+            .finally(() => {
+                if (!d.disposed) d.changed?.();
+            });
+        return task;
+    }
+
     async syncBinding(ctx, s, { manual = false, corpusId = '' } = {}) {
+        if (!manual && !corpusId && this._syncInFlight) return this._syncInFlight;
+        const run = this._runSyncBinding(ctx, s, { manual, corpusId });
+        if (!corpusId) {
+            this._syncInFlight = run.finally(() => {
+                if (this._syncInFlight === run) this._syncInFlight = null;
+            });
+            return this._syncInFlight;
+        }
+        return run;
+    }
+
+    async _runSyncBinding(ctx, s, { manual = false, corpusId = '' } = {}) {
         const d = this.d;
         const targetCtx = ctx || d.context();
         const targetState = s || d.state(targetCtx);
@@ -295,6 +377,7 @@ export class LoreCodexMode {
                 this._cachedCorpora = corpora;
             } catch { corpora = []; }
         }
+        let stateDirty = false;
         if (corpusId) {
             const matched = corpora.find(c => c.id === corpusId);
             if (matched) {
@@ -307,31 +390,46 @@ export class LoreCodexMode {
                     st.cursorSource = manual ? 'manual' : 'init_sync';
                 }
                 this.invalidatePool(targetState);
-                d.save(targetCtx, targetState);
-                return { ok: true, probe, corpusId: st.corpusId, corpusName: st.corpusName };
+                stateDirty = true;
+                await this._prewarmOverview(targetCtx, targetState, probe, st.corpusId, { manual });
+                if (stateDirty) d.save(targetCtx, targetState);
+                return { ok: true, probe, corpusId: st.corpusId, corpusName: st.corpusName, corpora };
             }
         }
         if (probe.ok && (manual || !st.corpusId)) {
-            const id = probe.corpusId || corpora[0]?.id || '';
-            const name = probe.corpusName || corpora.find(c => c.id === id)?.name || id;
+            const id = probe.corpusId || corpora[0]?.id || st.corpusId || '';
+            const meta = corpora.find(c => c.id === id);
+            const name = meta?.name || (probe.corpusName && probe.corpusName !== id ? probe.corpusName : '') || st.corpusName || probe.corpusName || id;
             if (id) {
+                const idChanged = st.corpusId !== id;
+                const nameChanged = Boolean(name && st.corpusName !== name);
                 st.corpusId = id;
                 st.corpusName = name;
-                const meta = corpora.find(c => c.id === id);
                 if (meta?.orderLabel) st.orderLabel = meta.orderLabel;
                 if (meta?.maxOrderAvailable != null) this._cachedMaxOrder.set(id, meta.maxOrderAvailable);
-                if (st.canonCursorOrder === null || (manual && !targetState.lorecodexEpisode)) {
-                    const effective = probe.binding?.effectiveMaxOrder ?? meta?.defaultMaxOrder ?? meta?.maxOrderAvailable ?? 0;
-                    st.canonCursorOrder = Number.isFinite(Number(effective)) ? Number(effective) : 0;
-                    st.cursorSource = manual ? 'manual' : 'init_sync';
-                    if (targetState.lorecodexSubMode === 'sandbox' && targetState.lorecodexBaselineOrder == null) {
-                        targetState.lorecodexBaselineOrder = st.canonCursorOrder;
+                const bindingOrder = probe.binding?.effectiveMaxOrder;
+                const hasBindingOrder = bindingOrder !== null && bindingOrder !== undefined && bindingOrder !== '' && Number.isFinite(Number(bindingOrder));
+                if (st.canonCursorOrder === null || (manual && !targetState.lorecodexEpisode && hasBindingOrder)) {
+                    const effective = hasBindingOrder ? Number(bindingOrder) : (meta?.defaultMaxOrder ?? meta?.maxOrderAvailable ?? null);
+                    if (effective !== null && Number.isFinite(Number(effective))) {
+                        st.canonCursorOrder = Number(effective);
+                        st.cursorSource = manual ? 'manual' : 'init_sync';
+                        if (targetState.lorecodexSubMode === 'sandbox' && targetState.lorecodexBaselineOrder == null) {
+                            targetState.lorecodexBaselineOrder = st.canonCursorOrder;
+                        }
+                        stateDirty = true;
                     }
                 }
-                this.invalidatePool(targetState);
-                d.save(targetCtx, targetState);
+                if (idChanged || nameChanged) stateDirty = true;
+                if (idChanged || manual) this.invalidatePool(targetState);
             }
         }
+        const activeId = st.corpusId || probe.corpusId || '';
+        if (probe.tier === 'v2' && activeId) {
+            const prewarmed = await this._prewarmOverview(targetCtx, targetState, probe, activeId, { manual });
+            if (prewarmed) stateDirty = true;
+        }
+        if (stateDirty) d.save(targetCtx, targetState);
         return { ok: probe.ok, probe, corpusId: st.corpusId, corpusName: st.corpusName, corpora };
     }
 
@@ -374,7 +472,7 @@ export class LoreCodexMode {
         const probe = probeLoreCodex(safeHost());
         if (!probe.ok) return false;
         const bindingOrder = probe.binding?.effectiveMaxOrder;
-        if (Number.isFinite(Number(bindingOrder))) {
+        if (bindingOrder !== null && bindingOrder !== undefined && bindingOrder !== '' && Number.isFinite(Number(bindingOrder))) {
             return this.setCursor(targetCtx, targetState, Number(bindingOrder), 'manual');
         }
         return false;
@@ -492,11 +590,36 @@ export class LoreCodexMode {
             supplement: '补充卡内物品/设定条目',
         }[targetState?.lorecodexUseEmbeddedWB || 'auto'];
 
+        const tier = probe.tier === 'v2' ? 2 : probe.tier === 'v1' ? 1 : 0;
+        const optedOut = probe.tier === 'opted_out';
+        const bound = Boolean(corpusId || probe.corpusId);
+        const status = optedOut
+            ? 'opted_out'
+            : tier >= 2
+                ? (bound ? 'ready' : 'unbound')
+                : tier === 1
+                    ? (bound ? 'v1' : 'unbound')
+                    : 'missing';
+        const bookTitle = st.corpusName || probe.corpusName || corpusId || '';
+        const anchorLabel = Number.isFinite(st.canonCursorOrder)
+            ? (arcTitle ? `第 ${st.canonCursorOrder} 章 · ${arcTitle}` : `第 ${st.canonCursorOrder} 章`)
+            : (arcTitle || '');
+        const cardBook = targetCtx?.characters?.[targetCtx?.characterId]?.data?.character_book;
+        const hasEmbeddedWB = Boolean(
+            cardBook && (Array.isArray(cardBook.entries) ? cardBook.entries.length > 0 : Object.keys(cardBook.entries || {}).length > 0)
+        );
+
         return {
             probe,
-            bookTitle: st.corpusName || probe.corpusName || '',
+            tier,
+            status,
+            optedOut,
+            bound,
+            anchorLabel,
+            hasEmbeddedWB,
+            bookTitle,
             corpusId,
-            hasBook: Boolean(probe.ok && (corpusId || probe.corpusId)),
+            hasBook: Boolean(probe.ok && bound),
             cursorOrder: st.canonCursorOrder,
             maxCorpusOrder,
             orderLabel: st.orderLabel || '章节进度',

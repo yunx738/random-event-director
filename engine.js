@@ -650,6 +650,9 @@ export class Director {
         if (activateDoupo) s.doupoChoice = 'on';
         if (!s.enabled) { this.runAbortCleanup?.(); this.runAbortCleanup = null; this.cancelFill(); this.clear(); this.run = null; this.busy = false; }
         this.save(ctx, s);
+        if (lorecodexChanged && s.lorecodexMode) {
+            this.lorecodex.maybeAutoSync?.(ctx, s);
+        }
         if (s.enabled && !this.busy && !activateDoupo && (!this.requireSetup || this.requireSetup())) {
             void this.refill();
         }

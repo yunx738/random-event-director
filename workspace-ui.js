@@ -475,8 +475,8 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     const codexPhaseNames = { interlude: '卷间休整', approaching: '山雨欲来', canon_window: '原典窗口' };
     function codexBadgeInfo(event) {
         if (event?.diverged || event?.motif === 'diverged') return ['diverged', '偏移', '由本局选择衍生的新走向'];
-        if (event?.motif === 'foreshadow') return ['foreshadow', '伏笔', '为后续节点埋下的微弱征兆'];
         if (event?.nodeId > 0) return ['canon', '原典', '对应原作脉络中的节点'];
+        if (event?.motif === 'foreshadow' || event?.motif === 'M2' || String(event?.motif || '').startsWith('M2_')) return ['foreshadow', '伏笔', '为后续节点埋下的微弱征兆'];
         return ['interlude', '卷间', '事件之间的原创日常或支线'];
     }
     function codexAnchorLabel(state) {

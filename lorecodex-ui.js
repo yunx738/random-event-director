@@ -73,19 +73,31 @@ function fallbackView(s) {
 
 function normalizeStatusView(raw, s) {
     if (!raw || typeof raw !== 'object') return fallbackView(s);
-    const tier = Number.isFinite(raw.tier) ? raw.tier : 0;
+    const probeTier = raw.probe?.tier;
+    const tier = Number.isFinite(raw.tier)
+        ? raw.tier
+        : probeTier === 'v2' ? 2 : probeTier === 'v1' ? 1 : 0;
+    const optedOut = Boolean(raw.optedOut ?? probeTier === 'opted_out');
+    const bookTitle = safeText(raw.bookTitle || raw.corpusName || raw.probe?.corpusName);
+    const bound = raw.bound !== undefined
+        ? Boolean(raw.bound)
+        : Boolean(raw.hasBook || raw.corpusId || raw.probe?.corpusId || bookTitle);
     let status = raw.status;
     if (!status) {
-        if (raw.optedOut) status = 'opted_out';
-        else if (tier >= 2) status = raw.bound !== false && raw.bookTitle ? 'ready' : 'unbound';
-        else if (tier === 1) status = raw.bookTitle ? 'v1' : 'unbound';
+        if (optedOut) status = 'opted_out';
+        else if (tier >= 2) status = bound ? 'ready' : 'unbound';
+        else if (tier === 1) status = bound ? 'v1' : 'unbound';
         else status = 'missing';
     }
     return {
         status,
         tier,
-        bookTitle: safeText(raw.bookTitle || raw.corpusName),
+        optedOut,
+        bound,
+        bookTitle,
+        corpusId: safeText(raw.corpusId || raw.probe?.corpusId),
         anchorLabel: safeText(raw.anchorLabel || raw.cursorLabel),
+        currentArcTitle: safeText(raw.currentArcTitle),
         phase: PHASE_LABELS[raw.phase] ? raw.phase : (s?.lorecodexState?.phase || 'interlude'),
         chapters: Array.isArray(raw.chapters) ? raw.chapters : [],
         divergenceCount: Number.isFinite(raw.divergenceCount)
@@ -119,12 +131,8 @@ export function mountLorecodexUI(host, director, context) {
         <small data-lorecodex="phase-note" hidden></small>
         <div class="red-actions" data-lorecodex="binding-actions">
           <button type="button" class="menu_button" data-lorecodex-action="sync">刷新书库状态</button>
-          <button type="button" class="menu_button" data-lorecodex-action="end">结束当前事件</button>
+          <button type="button" class="menu_button" data-lorecodex-action="end" hidden>结束当前事件</button>
         </div>
-      </div>
-      <div class="red-help-content" data-lorecodex="empty-guide" hidden>
-        <p data-lorecodex="empty-guide-text"></p>
-        <button type="button" class="menu_button" data-lorecodex-action="sync">重新检测书库</button>
       </div>
       <div class="red-setting-field">
         <span class="red-field-label">演绎方式</span>
@@ -181,13 +189,10 @@ export function mountLorecodexUI(host, director, context) {
     const bookTitle = el('book-title');
     const anchorStatus = el('anchor-status');
     const phaseNote = el('phase-note');
-    const emptyGuide = el('empty-guide');
-    const emptyGuideText = el('empty-guide-text');
     const submodeHint = el('submode-hint');
     const sandboxPanel = el('sandbox-options');
     const baselineCustomWrap = el('baseline-custom-wrap');
     const calibrateStatus = el('calibrate-status');
-    const calibrateDrawer = el('calibrate-drawer');
 
     const baselineModeSelect = field('baselineMode');
     const baselineOrderSelect = field('baselineOrder');
@@ -205,6 +210,7 @@ export function mountLorecodexUI(host, director, context) {
     let localBaselineMode = 'current';
     let lastView = null;
     let disposed = false;
+    const autoSyncKeys = new Set();
 
     function setNotice(text = '') {
         lastNotice = text;
@@ -289,7 +295,8 @@ export function mountLorecodexUI(host, director, context) {
         const unbound = view.status === 'unbound' || optedOut;
         const missing = view.status === 'missing';
 
-        // Binding card & empty guide (warm hairline tone, zero red alerts).
+        // Single binding card (warm hairline tone, zero duplicate box or red alerts).
+        const hasEpisode = Boolean(chat?.lorecodexEpisode || view.activeEpisode);
         if (ready) {
             bookTitle.textContent = view.bookTitle ? `《${view.bookTitle}》` : '已连接原作书库';
             anchorStatus.textContent = ['当前锚点', anchor || '正在等待定位', phaseLabel].join(' · ');
@@ -298,29 +305,33 @@ export function mountLorecodexUI(host, director, context) {
             if (view.hasEmbeddedWB) notes.push('主参考外置书库，世界书仅补缺');
             phaseNote.textContent = notes.join(' · ');
             phaseNote.hidden = false;
-            emptyGuide.hidden = true;
+            if (syncBtn) syncBtn.textContent = '刷新书库状态';
+            endBtn.hidden = !hasEpisode;
         } else if (degraded) {
             bookTitle.textContent = view.bookTitle ? `《${view.bookTitle}》 · 基础连接` : '原作书库 · 基础连接';
             anchorStatus.textContent = '当前书库版本较旧，仅支持基础检索；仍可正常进行卷间演绎。';
             phaseNote.textContent = view.hasEmbeddedWB ? '主参考外置书库，世界书仅补缺' : '';
             phaseNote.hidden = !phaseNote.textContent;
-            emptyGuide.hidden = true;
+            if (syncBtn) syncBtn.textContent = '刷新书库状态';
+            endBtn.hidden = !hasEpisode;
         } else if (unbound) {
             bookTitle.textContent = optedOut ? '已停用外置书库连接' : '尚未绑定原作书库';
             anchorStatus.textContent = optedOut
                 ? '当前书库插件处于停用状态。'
                 : '请先在原作书库插件中选择并绑定一本书。';
-            phaseNote.hidden = true;
-            emptyGuideText.textContent = optedOut
-                ? '已停用外置书库连接。若想使用典籍模式，请先在书库插件中重新选择一本书，再点下方「重新检测书库」。'
-                : '暂未选择原作书库。先在书库插件中绑定一本书，再点下方「重新检测书库」即可启用。';
-            emptyGuide.hidden = false;
+            phaseNote.textContent = optedOut
+                ? '在书库插件中重新选择一本书后，点击下方「重新检测书库」。'
+                : '在书库插件中绑定一本书后，点击下方「重新检测书库」即可启用。';
+            phaseNote.hidden = false;
+            if (syncBtn) syncBtn.textContent = '重新检测书库';
+            endBtn.hidden = true;
         } else {
             bookTitle.textContent = '未检测到外置书库';
             anchorStatus.textContent = '当前环境未启用外置原作书库扩展。';
-            phaseNote.hidden = true;
-            emptyGuideText.textContent = '本环境尚未安装或启用原作书库扩展。你可以先切换到「微澜 / 变奏 / 命轨 / 黄昏」继续游玩。';
-            emptyGuide.hidden = false;
+            phaseNote.textContent = '你可以先切换到「微澜 / 变奏 / 命轨 / 黄昏」继续游玩，或启用扩展后重新检测。';
+            phaseNote.hidden = false;
+            if (syncBtn) syncBtn.textContent = '重新检测书库';
+            endBtn.hidden = true;
         }
 
         // Submode segmented control.
@@ -364,16 +375,24 @@ export function mountLorecodexUI(host, director, context) {
         paceSelect.disabled = !state || busy;
 
         // Action buttons (never use [data-action], so ui.js:204 never locks them out).
-        const hasEpisode = Boolean(chat?.lorecodexEpisode || view.activeEpisode);
         if (syncBtn) syncBtn.disabled = busy;
-        const emptySyncBtn = emptyGuide.querySelector('[data-lorecodex-action="sync"]');
-        if (emptySyncBtn) emptySyncBtn.disabled = busy;
         endBtn.disabled = !chat || busy || !hasEpisode;
         resyncBtn.disabled = !chat || busy || !ready || isSandbox;
         clearDivBtn.hidden = view.divergenceCount <= 0;
         clearDivBtn.disabled = !chat || busy || view.divergenceCount <= 0;
 
         if (lastNotice) calibrateStatus.textContent = lastNotice;
+
+        // Zero-click non-blocking sync & chapter prewarm when v2 is ready without cached chapters.
+        if (state?.lorecodexMode && view.tier >= 2 && !view.optedOut && (!view.chapters.length || !state?.lorecodexState?.corpusId)) {
+            if (typeof director?.lorecodex?.maybeAutoSync === 'function') {
+                const task = director.lorecodex.maybeAutoSync(ctx, state);
+                if (task && typeof task.finally === 'function') task.finally(safeRefresh);
+            } else if (typeof director?.lorecodex?.syncBinding === 'function' && !autoSyncKeys.has(`${owner || 'default'}|${view.corpusId || 'none'}`)) {
+                autoSyncKeys.add(`${owner || 'default'}|${view.corpusId || 'none'}`);
+                void Promise.resolve(director.lorecodex.syncBinding(ctx, state, { manual: false })).finally(safeRefresh);
+            }
+        }
     }
 
     function safeRefresh() {
@@ -408,9 +427,13 @@ export function mountLorecodexUI(host, director, context) {
                 director?.changed?.();
             } else if (action === 'resync-cursor') {
                 if (!s) return;
-                await director?.lorecodex?.resyncCursor?.(ctx, s);
-                const label = formatAnchor(readView(ctx, s), s);
-                setNotice(label ? `已移至「${label}」，下次更新候选池时生效。` : '已按近期正文重新校准锚点。');
+                const ok = await director?.lorecodex?.resyncCursorFromRecent?.(ctx, s);
+                if (ok) {
+                    const label = formatAnchor(readView(ctx, s), s);
+                    setNotice(label ? `已移至「${label}」，下次更新候选池时生效。` : '已按近期正文重新校准锚点。');
+                } else {
+                    setNotice('暂未获取到书库当前章节进度，可直接在上方手动选择。');
+                }
                 director?.changed?.();
             } else if (action === 'clear-divergence') {
                 if (!s) return;
@@ -471,7 +494,6 @@ export function mountLorecodexUI(host, director, context) {
                     director?.update?.({ lorecodexBaselineOrder: currentOrder });
                     setNotice('已将沙盒起跑点同步至当前聊天进度。');
                 } else {
-                    calibrateDrawer.open = calibrateDrawer.open;
                     const order = Number(baselineOrderSelect.value);
                     if (Number.isFinite(order)) director?.update?.({ lorecodexBaselineOrder: order });
                 }
