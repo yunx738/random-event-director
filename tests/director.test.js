@@ -462,3 +462,106 @@ test('损坏的事件池安全返回失败，不调用副 AI、不覆盖原数�
 test('隐藏提示保留玩家行动边界', () => {
     assert.match(hiddenPrompt({ content: '门响了。' }), /不替玩家行动/);
 });
+
+test('旧存档含 poolLore: true 时原 4 玩法零 LoreCodexAPI 调用、不报错、不强切典籍模式', async () => {
+    let toolCalls = 0;
+    const prevApi = globalThis.LoreCodexAPI;
+    globalThis.LoreCodexAPI = {
+        apiVersion: 2,
+        executeBookTool: () => { toolCalls++; throw new Error('不应调用 LoreCodexAPI'); },
+        getBindingState: () => { toolCalls++; return { activeCorpusId: 'demo' }; },
+    };
+    try {
+        for (const modePatch of [
+            { visualPlay: 'calm', storyMode: false, progressionMode: false },
+            { visualPlay: 'change', storyMode: false, progressionMode: false },
+            { visualPlay: 'plot', storyMode: false, progressionMode: true },
+            { storyMode: true, progressionMode: false, storyIndex: { version: 3, total: 1, storyMode: 'sandbox', characterMode: 'open', creativeMode: 'creative', materials: [] } },
+        ]) {
+            const f = fixture();
+            f.ctx.chatMetadata[KEY] = {
+                ...f.state,
+                ...modePatch,
+                poolLore: true,
+                lorecodexMode: false,
+            };
+            const s = f.d.state();
+            assert.equal(s.lorecodexMode, false);
+            assert.equal('poolLore' in s, false);
+            if (!modePatch.storyMode) {
+                const msgs = await f.d.poolMessages(f.ctx, s, 6, new AbortController().signal);
+                assert.ok(msgs.length > 0);
+            }
+        }
+        assert.equal(toolCalls, 0);
+    } finally {
+        if (prevApi === undefined) delete globalThis.LoreCodexAPI;
+        else globalThis.LoreCodexAPI = prevApi;
+    }
+});
+
+test('典籍模式：三向预设桶切换不互踩，切出保留 lorecodexState', () => {
+    const f = fixture();
+    const s = f.state;
+    const regularPreset = { ...s.directorPreset };
+    f.d.applyPlay('dusk');
+    assert.equal(s.storyMode, true);
+    assert.equal(s.lorecodexMode, false);
+    const duskPreset = { ...s.directorPreset };
+    f.d.applyPlay('lorecodex');
+    assert.equal(s.lorecodexMode, true);
+    assert.equal(s.storyMode, false);
+    assert.equal(s.directorPreset.id, 'builtin-lorecodex');
+    s.lorecodexState.corpusId = 'demo-book';
+    s.lorecodexState.canonCursorOrder = 7;
+    s.lorecodexState.nodeStates.arc_1 = { status: 'done', order: 5, arcId: 'arc_1', title: '第一章', updatedFloor: 4 };
+    f.d.applyPlay('calm');
+    assert.equal(s.lorecodexMode, false);
+    assert.equal(s.storyMode, false);
+    assert.equal(s.directorPreset.id, regularPreset.id);
+    assert.equal(s.storyDirectorPreset.id, duskPreset.id);
+    assert.equal(s.lorecodexDirectorPreset.id, 'builtin-lorecodex');
+    assert.equal(s.lorecodexState.canonCursorOrder, 7);
+    assert.equal(s.lorecodexState.nodeStates.arc_1.status, 'done');
+});
+
+test('典籍模式：Swipe/删楼三层精确回滚与无损子模式切换', () => {
+    const f = fixture();
+    f.d.applyPlay('lorecodex');
+    const s = f.state;
+    const st = f.d.lorecodex.ensureState(f.ctx, s);
+    st.corpusId = 'book-1';
+    st.canonCursorOrder = 10;
+    s.lorecodexSubMode = 'canon';
+
+    // Submode handoff: canon -> semi -> sandbox -> canon keeps cursor and ledger intact.
+    f.d.lorecodex.switchSubMode(f.ctx, s, 'semi');
+    assert.equal(s.lorecodexSubMode, 'semi');
+    assert.equal(st.canonCursorOrder, 10);
+    f.d.lorecodex.switchSubMode(f.ctx, s, 'sandbox');
+    assert.equal(s.lorecodexSubMode, 'sandbox');
+    assert.equal(st.savedCanonCursorOrder, 10);
+    assert.equal(st.phase, 'interlude');
+    f.d.lorecodex.switchSubMode(f.ctx, s, 'canon');
+    assert.equal(s.lorecodexSubMode, 'canon');
+    assert.equal(st.canonCursorOrder, 10);
+
+    // Finish a canon episode on floor 2, then delete floor 2 (lorecodexEpisode is now null).
+    const longText = '这是一个足够长的有效正文段落。'.repeat(45);
+    const msg = { is_user: false, mes: longText, gen_finished: 'done', extra: { [KEY]: { cycleKey: 'ck_floor_2' } } };
+    f.ctx.chat.push(msg);
+    const floorId = f.ctx.chat.length - 1;
+    const track = { id: 'ep_1', event: { id: 'e1', title: '原典测试章', content: '测试', nodeId: 12, canonRef: { arcId: 'arc_11', nodeId: '12', order: 11 } }, turns: 1, baseTurns: 0, duration: 1, ending: 'fixed', floors: [], nextFloor: floorId };
+    f.d.lorecodex.onFloorProgress(f.ctx, s, track, floorId, 'ck_floor_2', msg, true);
+    assert.equal(st.canonCursorOrder, 11);
+    assert.equal(st.nodeStates.arc_11.status, 'done');
+    assert.equal(st.floorCheckpoints.length, 1);
+
+    // Delete floor 2 and verify rollback restores cursor 10 and removes arc_11!
+    f.ctx.chat.pop();
+    f.d.lorecodex.reconcileAndRollback(f.ctx, s, 'delete', f.ctx.chat.length);
+    assert.equal(st.canonCursorOrder, 10);
+    assert.equal(st.nodeStates.arc_11, undefined);
+    assert.equal(st.floorCheckpoints.length, 0);
+});
+

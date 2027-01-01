@@ -11,10 +11,15 @@ const fields = [
     'poolRefreshTurns', 'pendingEvent', 'recentEvent', 'majorEvent', 'progression',
     'storyEpisode', 'storyHalted', 'storyPoolReferenceKey', 'storyPoolDate',
     'storyReferenceLabel', 'storyReferenceKey', 'storyDate', 'nextStoryPool',
-    'stagePoolGuideId', 'storyPoolGuideId', 'fixedRoundProgress', 'nextDecision',
+    'stagePoolGuideId', 'storyPoolGuideId', 'lorecodexEpisode', 'lorecodexState',
+    'lorecodexPoolGuideId', 'fixedRoundProgress', 'nextDecision',
     'lastEventTurn', 'cycles', 'eventHistory',
 ];
-const modeFields = ['storyMode', 'progressionMode', 'visualPlay', 'diceMode', 'doupoChoice'];
+const modeFields = [
+    'storyMode', 'progressionMode', 'visualPlay', 'diceMode', 'doupoChoice',
+    'lorecodexMode', 'lorecodexSubMode', 'lorecodexManual', 'lorecodexUseEmbeddedWB',
+    'lorecodexAutoCursor', 'lorecodexBaselineOrder', 'lorecodexInterludePace',
+];
 
 function eventData(state) {
     const data = {};
@@ -26,11 +31,13 @@ function eventData(state) {
 
 function hasEvents(data) {
     return !!(data.pendingEvent || data.majorEvent || data.progression || data.storyEpisode ||
+        data.lorecodexEpisode || Object.keys(data.lorecodexState?.nodeStates || {}).length > 0 ||
         data.eventPool?.length || data.eventHistory?.length || data.lastEventTurn || data.recentEvent ||
         data.poolGenerated);
 }
 
 function playKey(state) {
+    if (state.lorecodexMode) return 'lorecodex';
     if (state.storyMode) return 'dusk';
     if (state.progressionMode) return 'plot';
     return state.visualPlay === 'calm' ? 'calm' : 'change';
@@ -80,7 +87,7 @@ async function upload(ctx, file) {
 }
 
 export function describeEvents(state, time) {
-    const track = state?.storyEpisode || state?.progression || state?.majorEvent;
+    const track = state?.storyEpisode || state?.lorecodexEpisode || state?.progression || state?.majorEvent;
     const title = track?.event?.title || state?.pendingEvent?.event?.title;
     const parts = [title || '暂无进行中的事件'];
     if (track) parts.push('已推进 ' + (track.turns || 0) + ' 回合');
@@ -193,8 +200,9 @@ export class EventArchive {
                 for (const field of modeFields) if (Object.hasOwn(entry.mode, field)) overlay[field] = entry.mode[field];
                 const play = plays.find(item => item.key === playKey(overlay));
                 if (!session.metadata[this.key] || play.key !== playKey(base)) {
-                    const preset = overlay.storyMode ? base.storyDirectorPreset :
-                        base.storyMode && base.visualPlay === overlay.visualPlay ? base.regularDirectorPreset : null;
+                    const preset = overlay.lorecodexMode ? base.lorecodexDirectorPreset
+                        : overlay.storyMode ? base.storyDirectorPreset
+                        : (base.storyMode || base.lorecodexMode) && base.visualPlay === overlay.visualPlay ? base.regularDirectorPreset : null;
                     overlay.directorPreset = { ...(preset || play.directorPreset) };
                     if (!session.metadata[this.key]) {
                         overlay.contextMessages = play.settings.contextMessages;

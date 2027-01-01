@@ -6,7 +6,9 @@ const shots=[
  {label:'重大事件',tag:'风云将起',sec:5,accent:'#efbe71',light:'#fff0c4',glow:'#fab654'},
  {label:'黄昏剧情',tag:'黄昏剧情',sec:5,accent:'#ffbd7c',light:'#fff0cf',glow:'#ff8242'},
  {label:'危险事件',tag:'',sec:5,accent:'#c17d82',light:'#e8b6a6',glow:'#983449'},
- {label:'黄昏危机',tag:'黄昏剧情',sec:5,accent:'#da8977',light:'#ffedd5',glow:'#aa3941'}
+ {label:'黄昏危机',tag:'黄昏剧情',sec:5,accent:'#da8977',light:'#ffedd5',glow:'#aa3941'},
+ {label:'典籍节点',tag:'原典新章',sec:5,accent:'#dfd1ab',light:'#f7eed3',glow:'#a89668'},
+ {label:'卷间逸事',tag:'卷间闲话',sec:3.5,accent:'#b8d8cc',light:'#eef7f3',glow:'#5e8f84'}
 ];
 const clamp=x=>Math.max(0,Math.min(1,x)),ease=x=>1-(1-clamp(x))**3,smooth=x=>(x=clamp(x),x*x*(3-2*x));
 const noise=i=>{const d=sin(i*72.31+6.75)*643.87;return d-Math.floor(d)};
@@ -14,11 +16,11 @@ const noise=i=>{const d=sin(i*72.31+6.75)*643.87;return d-Math.floor(d)};
 function draw(el,k,time,title,still){
  const c=el.getContext('2d'),s=shots[k],{accent,light,glow,sec}=s;
  c.resetTransform();c.clearRect(0,0,el.width,el.height);
- const out=[.41,.52,.62,.62,.65,.68][k],remain=sec-time,end=still?0:smooth(1-remain/out),t=still?(k===5?2.65:1.5):time;
- const open=ease(t/(k<2?.62:.89)),intro=smooth((t-.02)/(k===0?.24:.4)),a=intro*(1-end);
- const textIn=still?1:smooth((t-[.12,.165,.36,.28,.16,.2][k])/[.28,.39,.39,.45,.39,.39][k]);
- const u=clamp(1-time/sec),major=k===2,dusk=k===3,danger=k===4,eclipse=k===5;
- const cy=[71,65,56,48,58,47][k];
+ const out=[.41,.52,.62,.62,.65,.68,.62,.52][k],remain=sec-time,end=still?0:smooth(1-remain/out),t=still?(k===5?2.65:1.5):time;
+ const open=ease(t/(k<2||k===7?.62:.89)),intro=smooth((t-.02)/(k===0?.24:.4)),a=intro*(1-end);
+ const textIn=still?1:smooth((t-[.12,.165,.36,.28,.16,.2,.28,.18][k])/[.28,.39,.39,.45,.39,.39,.42,.36][k]);
+ const u=clamp(1-time/sec),major=k===2,dusk=k===3,danger=k===4,eclipse=k===5,codex=k===6,codexGap=k===7;
+ const cy=[71,65,56,48,58,47,48,54][k];
  c.scale(el.width/320,el.height/184);c.translate(160,0);c.lineCap='round';c.lineJoin='round';
  function alpha(v){c.globalAlpha=clamp(a*v)}
  function aura(x,y,w,h,color,amount){
@@ -51,12 +53,12 @@ function draw(el,k,time,title,still){
   c.textBaseline='middle';c.textAlign='center';c.shadowBlur=9;c.shadowColor='#040815';c.fillStyle=col;alpha(amount);
   letters.forEach((ch,i)=>c.fillText(ch,(i-(letters.length-1)/2)*(size+tracking),0));c.restore()
  }
- const tx=[101,104,113,119,110,118][k],ty=86,bar=tx+[24,26,29,29,28,29][k],span=[73,94,107,103,92,105][k];
+ const tx=[101,104,113,119,110,118,118,111][k],ty=86,bar=tx+[24,26,29,29,28,29,29,26][k],span=[73,94,107,103,92,105,105,94][k];
  // Feathered ink wash keeps the margin unobtrusive over dense prose.
  
  el.parentElement.style.setProperty('--opacity',a.toFixed(3));
  el.parentElement.style.setProperty('--inset',k===0?'18%':'0%');
- const bg=eclipse?'#311323':danger?'#270919':dusk?'#341626':major?'#111626':'#081930';
+ const bg=eclipse?'#311323':danger?'#270919':dusk?'#341626':codex?'#162326':codexGap?'#16242a':major?'#111626':'#081930';
  c.save();c.translate(0,k===0?88:96);c.scale((k===0?139:159)*(.83+.17*open),k===0?53:79);
  const ink=c.createRadialGradient(0,0,0,0,0,1);ink.addColorStop(0,bg+'fa');ink.addColorStop(.52,bg+'b9');ink.addColorStop(.8,bg+'50');ink.addColorStop(1,bg+'00');
  c.fillStyle=ink;alpha(danger?.53:.9);c.fillRect(-1,-1,2,2);c.restore();
@@ -242,6 +244,33 @@ function draw(el,k,time,title,still){
    const q=noise(i+19)*tau,r=20+wave*(22+noise(i+39)*77);
    line(r*cos(q),cy+r*sin(q)*.65,(r+9*(1-wave))*cos(q),cy+(r+9*(1-wave))*sin(q)*.65,light,.92,(1-wave)*.94)
   }
+ }else if(codex||codexGap){
+  // An unfolded linear book scroll with warm gold filigree (codex) or bamboo-jade breeze (codexGap).
+  const w=codex?26*open:21*open,h=codex?14:11;
+  aura(0,cy,codex?108:88,codex?44:34,glow,codex?.34:.28);
+  aura(0,cy,40,26,accent,codex?.26:.2);
+  for(let sign of [-1,1]){
+   c.save();c.scale(sign,1);
+   beam((codex?66:56)*open,cy,32*open,accent,codex?.74:.6,.85);
+   alpha(open);c.strokeStyle=light;c.lineWidth=1.15;c.beginPath();
+   c.moveTo(0,cy-h*.35);
+   c.quadraticCurveTo(w*.45,cy-h*.72,w,cy-h*.42);
+   c.lineTo(w,cy+h*.52);
+   c.quadraticCurveTo(w*.45,cy+h*.18,0,cy+h*.62);
+   c.stroke();
+   alpha(open*.45);c.strokeStyle=accent;c.lineWidth=.8;c.beginPath();
+   c.moveTo(w*.22,cy-h*.08);c.quadraticCurveTo(w*.52,cy-h*.22,w*.78,cy-h*.08);
+   c.moveTo(w*.22,cy+h*.2);c.quadraticCurveTo(w*.52,cy+h*.06,w*.78,cy+h*.2);
+   c.stroke();
+   if(codex)star(w+18*open,cy,1.8,light,.75*open);
+   c.restore()
+  }
+  line(0,cy-h*.35,0,cy+h*.62,light,1.1,open*.9);
+  line(-w*.75,cy+h*.82,w*.75,cy+h*.82,accent,.85,open*.55);
+  star(0,cy-h*1.05,codex?4.2:3.1,light,open*.92);
+  if(codex&&!still){
+   const f=(t*.28)%1;arc(0,cy,14+38*f,0,tau,accent,.7,(1-f)*.26)
+  }
  }else{
   const y=cy+10;
   aura(0,y-3,112,44,'#ff732b',.39);aura(0,y-6,45,28,'#ffae45',.62);
@@ -259,35 +288,36 @@ function draw(el,k,time,title,still){
   for(let i=0;i<4;i++){let x=42+i*11+t*2.3,Y=y-18+5*sin(i*2)-t*.7;
    c.strokeStyle=light;c.lineWidth=.85;alpha(.87*open);c.beginPath();c.moveTo(x-4,Y-1.2);c.quadraticCurveTo(x-2,Y-1.6,x,Y+1);c.quadraticCurveTo(x+1,Y-1.5,x+4,Y-2);c.stroke()}
  }
- const count=danger?0:major?40:dusk?18:k===1?13:6;
+ const count=danger?0:major?40:dusk?18:codex?18:codexGap?11:k===1?13:6;
  for(let i=0;i<count;i++){
   const life=(t*(major?.22:.16)+noise(i+44))%1,x=(noise(i+3)>.5?1:-1)*(33+noise(i+27)*92)*(.5+open*.5)+6*sin(i+t),y=cy+31-68*life+noise(i+8)*24;
   const power=sin(life*Math.PI)*(.35+.65*noise(i+15));
   if(i%6===0)star(x,y,1.2+noise(i)*2.2,light,power);else arc(x,y,.5+noise(i+11)*.68,0,tau,accent,1,power,true)
  }
- if(dusk){
+ if(dusk||codex||codexGap){
    const sx=s.tag.length===3?37:46,ext=37*open;
    for(let d of [1,-1]){
     c.save();c.scale(d,1);beam(sx+ext*.47,ty,ext*.52,accent,.8,.8);star(sx+2,ty,1.9,accent,.9);c.restore()
    }
    lettering(s.tag,ty,13,3.4,accent,open)
  }
- if(!danger)lettering(title,tx,[22,27,30,28][k],2.6+(1-textIn)*(major?6:2),light,textIn);
+ if(!danger)lettering(title,tx,[22,27,30,28,28,28,28,26][k],2.6+(1-textIn)*(major?6:2),light,textIn);
  // Hairline countdown under the title, from right to left.
  const h=span*open,tip=h*(2*u-1);
  line(-h,bar,h,bar,accent,.88,.22);line(-h,bar,tip,bar,accent,1,.86);
  aura(tip,bar,13,5,glow,danger?.34:.73);star(tip,bar,danger?1.65:2.34,light);
 }
 
-export function arrivalKind(event, story) {
+export function arrivalKind(event, story, lorecodex) {
+    if (lorecodex) return event?.nodeId > 0 ? 6 : 7;
     if (story) return event.danger ? 5 : 3;
     if (event.danger) return 4;
     return event.severity === 'major' ? 2 : event.severity === 'flash' || event.instant ? 0 : 1;
 }
 
-export function playArrival(host, event, story, reduced, finish) {
+export function playArrival(host, event, story, reduced, finish, lorecodex = false) {
     const win = host.ownerDocument.defaultView;
-    const k = arrivalKind(event, story);
+    const k = arrivalKind(event, story, lorecodex);
     const shot = shots[k];
     const canvas = host.querySelector('canvas');
     const title = Array.from(event.title.trim());

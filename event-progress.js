@@ -3,7 +3,7 @@ import { completedStory } from './story-worldbook.js';
 import { selectedSwipe } from './floor-markers.js';
 
 export function activeTrack(s) {
-    return s?.storyEpisode || s?.majorEvent || (s?.progression?.awaitingNext ? null : s?.progression);
+    return s?.storyEpisode || s?.lorecodexEpisode || s?.majorEvent || (s?.progression?.awaitingNext ? null : s?.progression);
 }
 
 export function prepareTrack(s, ctx, track, turns = 0) {

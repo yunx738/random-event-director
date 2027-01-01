@@ -8,6 +8,7 @@ import { settingHelp } from './settings-layout.js';
 import { plays, currentPlay, playAdvice } from './play-styles.js';
 import { linked } from './doupo.js';
 import { mountStoryVectors } from './story-vector-ui.js';
+import { mountLorecodexUI } from './lorecodex-ui.js';
 
 export function mountUI(director, context, doc = document) {
     if (!doc?.body) return null;
@@ -57,6 +58,7 @@ export function mountUI(director, context, doc = document) {
         <button type="button" class="menu_button red-cancel-preparation" data-action="cancel-index" hidden>取消读取世界书</button>
         ${settingHelp('剧情世界书', '<p>初月只读卡内世界书，包含停用条目。超长条目在本地分段，副 AI 根据目录和选段判断全书类型，尽量一次完成。资料多时可能分批调用并产生费用。中断后可继续，重建成功才替换已有索引。</p><p>本地定位参考正文日期、卷章和近期经历。向量辅助还会查找语义相近的段落，连接失败时回到本地定位。切换定位方式无需重建索引。</p><p>没有预设剧情也能使用。手动调整剧情或角色类型会清空旧候选，保留进行中的剧情。</p>')}
       </div></section>
+      <section class="red-settings-section" data-role="lorecodex-settings" hidden></section>
       <details class="red-settings-section"><summary>事件追踪与收尾</summary><div class="red-settings-content">
         <label class="red-column">事件追踪栏<select class="text_pole" data-setting="trackerDisplay"><option value="auto">7 秒后收起</option><option value="always">始终显示</option><option value="hidden">完全隐藏</option></select></label>
         <label class="red-column">事件结束方式<select class="text_pole" data-setting="endingMode"><option value="fixed">定回合收尾</option><option value="smart">智能判断收尾</option></select></label>
@@ -75,7 +77,7 @@ export function mountUI(director, context, doc = document) {
         <label class="red-column">随机事件概率（%）<input class="text_pole" type="number" min="0" max="100" data-setting="triggerProbability"></label>
       </div></details>
       <section class="red-settings-section"><h3>上下文与参考</h3><div class="red-settings-content">
-        <p class="red-help">自动参考酒馆提示词。普通模式补入最近 6 层，黄昏模式补入 16 层，包含隐藏楼层，跳过 0 楼。无法取得预览时使用近期正文和背景资料。</p>
+        <p class="red-help">自动参考酒馆提示词。普通模式补入最近 6 层，黄昏或典籍模式补入 16 层，包含隐藏楼层，跳过 0 楼。无法取得预览时使用近期正文和背景资料。</p>
         <p class="red-help red-inline-status" data-role="main-prompt-status"></p>
       </div></section>
       <section class="red-settings-section"><h3>显示与注入</h3><div class="red-settings-content">
@@ -119,6 +121,7 @@ export function mountUI(director, context, doc = document) {
     // Build the panel offscreen. Its final home is the director window.
     const connectionUI = mountConnectionUI(root.querySelector('[data-role="connection-host"]'), director, doc);
     const vectorUI = mountStoryVectors(root.querySelector('[data-role="story-vectors"]'), director, context);
+    const lorecodexUI = mountLorecodexUI(root.querySelector('[data-role="lorecodex-settings"]'), director, context);
     const headerUI = mountHeaderUI(root.querySelector('[data-role="header-host"]'), director, context, doc);
     const presetUI = mountPresetUI(root.querySelector('[data-role="preset-host"]'), director, context, doc);
     let notice = '', lastOwner = null, workspace;
@@ -130,9 +133,12 @@ export function mountUI(director, context, doc = document) {
         field('settings-scope').textContent = chat ? '正在编辑当前聊天的设置。' : '未打开聊天：可以配置 API 和预设；下方选项保存为新聊天默认值，不改变已有聊天。';
         field('new-chat-enabled').checked = director.defaultEnabled();
         root.classList.toggle('red-dusk', Boolean(s?.storyMode));
+        root.classList.toggle('red-lorecodex', Boolean(s?.lorecodexMode));
         field('story-settings').hidden = !s?.storyMode;
+        field('lorecodex-settings').hidden = !s?.lorecodexMode;
         const inDoupo = linked(context(),chat);
         vectorUI.refresh(chat, inDoupo);
+        lorecodexUI.refresh(chat, s);
         const index = chat?.storyIndex, ready = indexed(index), draft = chat?.storyDraft;
         const progress = field('story-progress');
         const vectors = director.fill?.vectorProgress;
@@ -163,7 +169,7 @@ export function mountUI(director, context, doc = document) {
         }
         root.querySelector('[data-action="story-index"]').hidden = inDoupo;
         if (inDoupo) field('story-index-status').textContent = '斗破联动 · 使用专属原著索引。有相关节点时，准备新池会先调用副 AI 核对必要前置。';
-        const automatic = !s?.storyMode && s?.diceMode !== 'instant';
+        const automatic = !s?.storyMode && !s?.lorecodexMode && s?.diceMode !== 'instant';
         field('progression-settings').hidden = !automatic || !s?.progressionMode;
         for (const key of ['progressionMode','fixedRoundEnabled','triggerProbability']) {
             const input = root.querySelector('[data-setting="' + key + '"]');
@@ -209,7 +215,7 @@ export function mountUI(director, context, doc = document) {
         cancelIndex.hidden = director.fill?.kind !== 'story-index';
         cancelIndex.disabled = cancelIndex.hidden;
         for (const name of ['progressionMode', 'fixedRoundEnabled', 'fixedRoundInterval', 'triggerProbability']) {
-            const control = root.querySelector(`[data-setting="${name}"]`); if (control && s?.storyMode) control.disabled = true;
+            const control = root.querySelector(`[data-setting="${name}"]`); if (control && (s?.storyMode || s?.lorecodexMode)) control.disabled = true;
         }
         root.querySelector('[data-action="story-index"]').disabled = !chat || director.busy || Boolean(director.fill || chat.storyEpisode || director.discussion?.chatTask);
         root.querySelector('[data-action="story-end"]').disabled ||= !chat?.storyEpisode;
@@ -269,6 +275,10 @@ export function mountUI(director, context, doc = document) {
             try {
                 director.applyPlay(play); refresh();
                 if (play === 'dusk' && director.state()) director.requestStoryReading?.();
+                else if (play === 'lorecodex' && director.state()) {
+                    void Promise.resolve(director.lorecodex?.syncBinding?.(context(), director.state(), { manual: true }))
+                        .finally(() => refresh());
+                }
             } catch (error) { field('play-info').textContent = error.message; }
             return;
         }
@@ -304,7 +314,7 @@ export function mountUI(director, context, doc = document) {
     field('pool').addEventListener('toggle', refresh);
     function dispose() {
         workspace?.dispose();
-        connectionUI.dispose(); vectorUI.dispose(); headerUI.dispose(); presetUI.dispose();
+        connectionUI.dispose(); vectorUI.dispose(); lorecodexUI.dispose(); headerUI.dispose(); presetUI.dispose();
         root.removeEventListener('change', onChange); root.removeEventListener('input', onInput);
         root.removeEventListener('click', onClick); field('pool').removeEventListener('toggle', refresh);
         root.remove();

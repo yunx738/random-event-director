@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Director, config, parseEvents } from '../engine.js';
 import { Discussion } from '../discussion.js';
 import { nativeHeaderReference } from '../headers.js';
-import { DEFAULT_PRESET, MEDIUM_PRESET, PLOT_PRESET, STORY_PRESET, PresetLibrary } from '../presets.js';
+import { DEFAULT_PRESET, MEDIUM_PRESET, PLOT_PRESET, STORY_PRESET, LORECODEX_PRESET, PresetLibrary } from '../presets.js';
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const prose = '事件继续发展。'.repeat(90);
@@ -42,7 +42,7 @@ function fixture({ duration = 5, guideSeverity } = {}) {
 
 test('中量与剧情预设可选，轻量仍为默认；旧格式不误识别为重大事件', () => {
     const library = new PresetLibrary({ storage: () => ({}) });
-    assert.deepEqual(library.list().map(p => p.id), [DEFAULT_PRESET.id, MEDIUM_PRESET.id, PLOT_PRESET.id, STORY_PRESET.id]);
+    assert.deepEqual(library.list().map(p => p.id), [DEFAULT_PRESET.id, MEDIUM_PRESET.id, PLOT_PRESET.id, STORY_PRESET.id, LORECODEX_PRESET.id]);
     assert.throws(() => library.remove(MEDIUM_PRESET.id), /内置/);
     assert.throws(() => library.remove(PLOT_PRESET.id), /内置/);
     assert.equal(config().majorEventTurns, 5);

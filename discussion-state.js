@@ -12,7 +12,7 @@ export function discussionState(state, defaultPersona) {
     const proposal = raw.proposal?.id && raw.proposal?.summary ? { id: bounded(raw.proposal.id, 100), summary: text(raw.proposal.summary), messageId: bounded(raw.proposal.messageId, 100) || (messages.at(-1)?.role === 'assistant' && !messages.at(-1)?.refused ? messages.at(-1).id : '') } : null;
     const guide = raw.guide?.id && raw.guide?.summary
         ? { id: bounded(raw.guide.id, 100), summary: text(raw.guide.summary) } : null;
-    if (guide && Array.isArray(raw.guide.pool) && raw.guide.pool.length && !state.storyMode && !state.progression?.started) {
+    if (guide && Array.isArray(raw.guide.pool) && raw.guide.pool.length && !state.storyMode && !state.lorecodexMode && !state.progression?.started) {
         const candidates = raw.guide.pool.filter(item => item?.id && item.title && item.content);
         if (candidates.length) {
             state.eventPool = candidates.map(item => ({ ...item, ...sceneFields(item), status: 'available' }));

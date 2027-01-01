@@ -18,7 +18,9 @@ export function hasV3Data(state) {
         || state?.storyIndex?.version === 3 || Array.isArray(state?.storyDraft?.batches);
 }
 export const DEFAULTS = Object.freeze({ enabled: false, inspirationEnabled: true, writingStyle: '', storyLength: 'natural', strictPool: false, smartExtract: true, semanticRefinement: false, triggerProbability: 25, fixedRoundEnabled: false, fixedRoundInterval: 5, targetCount: 10,
-    refillThreshold: 2, expiryTurns: 5, feimu: false, feimuLevel: 'balanced', majorEventTurns: 5, stageTurns: 3, storyTurns: 5, doupoTurns: 5, endingMode: 'fixed', trackerDisplay: 'auto', diceMode: 'pool', storyMode: false, storyManual: false, progressionMode: false, progressionCycles: 5, contextMessages: 6, hideDice: false,
+    refillThreshold: 2, expiryTurns: 5, feimu: false, feimuLevel: 'balanced', majorEventTurns: 5, stageTurns: 3, storyTurns: 5, doupoTurns: 5, endingMode: 'fixed', trackerDisplay: 'auto', diceMode: 'pool', storyMode: false, storyManual: false,
+    lorecodexMode: false, lorecodexSubMode: 'semi', lorecodexManual: false, lorecodexTurns: 5, lorecodexInterludePace: 'balanced', lorecodexUseEmbeddedWB: 'auto', lorecodexAutoCursor: true, lorecodexBaselineOrder: null,
+    progressionMode: false, progressionCycles: 5, contextMessages: 6, hideDice: false,
     allowCrises: true, showArrivals: true,
     timeoutSeconds: 45, unlimitedGenerationTime: true, useCurrentModel: true, outgoingInjection: true, injectionMode: 'force', forceInjection: true, model: '', worldNotes: '', directorPreset: null, headerPreset: null });
 const REPLAY = new Set(['regenerate', 'swipe', 'continue', 'append']);
@@ -28,6 +30,11 @@ const clamp = (value, fallback, min, max) => Number.isFinite(Number(value))
 export function config(raw = {}) {
     const migrated = raw.setupVersion === 1;
     const injectionMode = migrated && ['user', 'system', 'force'].includes(raw.injectionMode) ? raw.injectionMode : 'force';
+    const lorecodexMode = raw.lorecodexMode === true;
+    const storyMode = !lorecodexMode && raw.storyMode === true;
+    const progressionMode = !lorecodexMode && !storyMode && raw.progressionMode === true;
+    const baseline = raw.lorecodexBaselineOrder === null || raw.lorecodexBaselineOrder === undefined || raw.lorecodexBaselineOrder === ''
+        ? null : (Number.isFinite(Number(raw.lorecodexBaselineOrder)) ? Math.max(0, Math.round(Number(raw.lorecodexBaselineOrder))) : null);
     return { setupVersion: 1, enabled: raw.enabled === true,
         inspirationEnabled: raw.inspirationEnabled !== false,
         writingStyle: validStyle(raw.writingStyle) ? raw.writingStyle : '',
@@ -37,16 +44,25 @@ export function config(raw = {}) {
         fixedRoundEnabled: raw.fixedRoundEnabled === true,
         fixedRoundInterval: clamp(raw.fixedRoundInterval, 5, 1, 100),
         diceMode: raw.diceMode === 'instant' ? 'instant' : 'pool',
-        storyMode: raw.storyMode === true,
+        storyMode,
         storyManual: raw.storyManual === true,
-        progressionMode: raw.storyMode !== true && raw.progressionMode === true,
+        lorecodexMode,
+        lorecodexSubMode: ['canon', 'semi', 'sandbox'].includes(raw.lorecodexSubMode) ? raw.lorecodexSubMode : 'semi',
+        lorecodexManual: raw.lorecodexManual === true,
+        lorecodexTurns: clamp(raw.lorecodexTurns, 5, 1, 20),
+        lorecodexInterludePace: ['relaxed', 'balanced', 'brisk'].includes(raw.lorecodexInterludePace) ? raw.lorecodexInterludePace : 'balanced',
+        lorecodexUseEmbeddedWB: ['auto', 'off', 'supplement'].includes(raw.lorecodexUseEmbeddedWB) ? raw.lorecodexUseEmbeddedWB : 'auto',
+        lorecodexAutoCursor: raw.lorecodexAutoCursor !== false,
+        lorecodexBaselineOrder: baseline,
+        progressionMode,
         endingMode: raw.endingMode === 'smart' ? 'smart' : 'fixed',
         trackerDisplay: ['always', 'hidden'].includes(raw.trackerDisplay) ? raw.trackerDisplay : 'auto',
         stageTurns: clamp(raw.stageTurns, 3, 1, 20), storyTurns: clamp(raw.storyTurns, 5, 1, 20),
         doupoTurns: clamp(raw.doupoTurns, 5, 1, 20),
         progressionCycles: clamp(raw.progressionCycles ?? raw.progressionTurns, 5, 1, 20),
         targetCount: clamp(raw.targetCount, 10, 1, 20), refillThreshold: clamp(raw.refillThreshold, 2, 0, 19),
-        expiryTurns: clamp(raw.expiryTurns, 5, 3, 5), majorEventTurns: clamp(raw.majorEventTurns, 5, 1, 20), contextMessages: raw.storyMode === true ? 16 : 6,
+        expiryTurns: clamp(raw.expiryTurns, 5, 3, 5), majorEventTurns: clamp(raw.majorEventTurns, 5, 1, 20),
+        contextMessages: (storyMode || lorecodexMode) ? 16 : 6,
         strictPool: raw.strictPool === true, smartExtract: raw.smartExtract !== false, semanticRefinement: raw.semanticRefinement === true,
         hideDice: raw.hideDice === true,
         visualPlay: ['calm','change','plot'].includes(raw.visualPlay) ? raw.visualPlay :
@@ -189,6 +205,7 @@ export class Director {
         this.mainPromptSnapshots = new WeakMap();
         this.preparations = new Preparations(this);
         this.story = new StoryMode(this);
+        this.lorecodex = new LoreCodexMode(this);
     }
     // Rendering must not initialise metadata, migrate turns or bind a preset.
     viewState(ctx = this.context()) {
@@ -260,7 +277,11 @@ export class Director {
         Object.assign(state, config(state));
         delete state.includeHiddenMessages;
         delete state.useMainPromptContext;
+        delete state.poolLore;
         if (!state.storyMode) state.storyEpisode = null;
+        if (!state.lorecodexMode) state.lorecodexEpisode = null;
+        if (state.lorecodexEpisode && (!state.lorecodexEpisode.id || !state.lorecodexEpisode.event?.content)) state.lorecodexEpisode = null;
+        if (state.lorecodexMode || state.lorecodexState) this.lorecodex.ensureState(ctx, state);
         if (state.storyIndex && state.storyIndex.version !== 3) {
             // Retire legacy index data without touching a live episode or other play modes.
             delete state.storyIndex;
@@ -442,7 +463,8 @@ export class Director {
     }
     generationFailed(ctx, state, error, target, { reroll = false, draw = false } = {}) {
         const stage = { pool: '事件池生成', instant: '即时情境生成', guide: '方向事件生成',
-            story: '剧情事件池生成', 'story-index': '剧情索引建立' }[target];
+            story: '剧情事件池生成', 'story-index': '剧情索引建立',
+            lorecodex: '典籍事件池生成', 'lorecodex-unlock': '典籍前置核对' }[target];
         const presentation = describeFailure(error, target, state.generationFailure);
         if (target === 'story-index' && state.storyDraft) {
             presentation.action = '继续读取';
@@ -486,6 +508,11 @@ export class Director {
                 draw: !!failure.draw, reroll: !!failure.reroll,
                 avoid: failure.reroll ? s.pendingEvent?.event : undefined });
         }
+        if (s.lorecodexMode) {
+            if (failure.target === 'instant') return this.rollInstant({ refresh: true, draw: failure.draw ?? true });
+            return this.lorecodex.prepare({ replace: true, manual: true, draw: !!failure.draw, reroll: !!failure.reroll,
+                avoid: failure.reroll ? s.pendingEvent?.event : undefined });
+        }
         if (failure.target === 'instant') return this.rollInstant({ refresh: true, draw: failure.draw ?? true });
         if (failure.target === 'pool' && failure.draw && s.pendingEvent && !this.runningEvent(s)) return this.regeneratePool();
         const draw = !!failure.draw;
@@ -508,7 +535,7 @@ export class Director {
         if (this.busy || this.fill) throw new Error('请等待当前生成完成后切换玩法');
         if (linked(this.context(), this.state())) throw new Error('斗破联动使用专属玩法');
         const settings = { ...play.settings };
-        if (key !== 'dusk') settings.visualPlay = key;
+        if (!['dusk', 'lorecodex'].includes(key)) settings.visualPlay = key;
         this.update(settings, { switchingPlay: true });
     }
     update(values, { activateDoupo = false, switchingPlay = false } = {}) {
@@ -526,25 +553,57 @@ export class Director {
         const progressionChanged = next.progressionMode !== s.progressionMode;
         const diceModeChanged = next.diceMode !== s.diceMode;
         const storyChanged = next.storyMode !== s.storyMode;
-        if (storyChanged || activateDoupo || switchingPlay || progressionChanged || diceModeChanged) {
+        const lorecodexChanged = next.lorecodexMode !== s.lorecodexMode;
+        const lorecodexSubChanged = next.lorecodexMode && s.lorecodexMode && next.lorecodexSubMode !== s.lorecodexSubMode;
+        const lorecodexConfigChanged = next.lorecodexMode && s.lorecodexMode && (
+            next.lorecodexBaselineOrder !== s.lorecodexBaselineOrder ||
+            next.lorecodexInterludePace !== s.lorecodexInterludePace ||
+            next.lorecodexUseEmbeddedWB !== s.lorecodexUseEmbeddedWB
+        );
+        if (storyChanged || lorecodexChanged || activateDoupo || switchingPlay || progressionChanged || diceModeChanged) {
             delete s.lastEventTurn;
             delete s.nextDecision;
         }
-        if (storyChanged || activateDoupo || switchingPlay) {
+        if (storyChanged || lorecodexChanged || activateDoupo || switchingPlay) {
             if (this.busy) throw new Error('请等待主聊天生成结束后切换剧情模式');
+            const prevMode = s.lorecodexMode ? 'lorecodex' : s.storyMode ? 'dusk' : 'regular';
+            const nextMode = next.lorecodexMode ? 'lorecodex' : next.storyMode ? 'dusk' : 'regular';
             this.cancelFill(); this.discussion?.cancel(); this.clear(); this.run = null;
             this.story.finishHistory(ctx, s, '已切换玩法');
-            s.pendingEvent = null; s.majorEvent = null; s.progression = null; s.storyEpisode = null;
-            s.storyHalted = false; s.nextStoryPool = false; s.storyPoolGuideId = null;
+            if (prevMode === 'lorecodex' && nextMode !== 'lorecodex') {
+                this.lorecodex.finishHistory(ctx, s, '已切换玩法');
+            }
+            s.pendingEvent = null; s.majorEvent = null; s.progression = null; s.storyEpisode = null; s.lorecodexEpisode = null;
+            s.storyHalted = false; s.nextStoryPool = false; s.storyPoolGuideId = null; s.lorecodexPoolGuideId = null;
             s.eventPool = []; s.cycles = {}; s.poolRefreshTurns = undefined; s.poolGenerated = false; s.poolFocusId = '';
             s.refillAttempt = null; s.refillStopped = false; s.generationFailure = null; s.error = '';
             s.discussion.guide = null; s.discussion.proposal = null;
-            if (storyChanged && next.storyMode) {
-                s.regularDirectorPreset = s.directorPreset; s.regularDiceMode = s.diceMode; s.regularProgressionMode = s.progressionMode;
-                next.directorPreset = s.storyDirectorPreset || { ...STORY_PRESET }; next.diceMode = 'pool';
-            } else if (storyChanged) {
-                s.storyDirectorPreset = s.directorPreset; next.directorPreset = s.regularDirectorPreset || { ...NEW_CHAT_PLAY.directorPreset };
-                next.diceMode = s.regularDiceMode === 'instant' ? 'instant' : 'pool'; next.progressionMode = s.regularProgressionMode === true;
+            // 3-way preset bucket switching (prevMode -> nextMode) prevents dusk <-> lorecodex collisions.
+            if (prevMode !== nextMode) {
+                if (prevMode === 'regular') {
+                    s.regularDirectorPreset = s.directorPreset;
+                    s.regularDiceMode = s.diceMode;
+                    s.regularProgressionMode = s.progressionMode;
+                } else if (prevMode === 'dusk') {
+                    s.storyDirectorPreset = s.directorPreset;
+                } else {
+                    s.lorecodexDirectorPreset = s.directorPreset;
+                }
+                if (nextMode === 'lorecodex') {
+                    next.directorPreset = s.lorecodexDirectorPreset || { ...LORECODEX_PRESET };
+                    next.diceMode = s.diceMode === 'instant' ? 'instant' : 'pool';
+                } else if (nextMode === 'dusk') {
+                    next.directorPreset = s.storyDirectorPreset || { ...STORY_PRESET };
+                    next.diceMode = 'pool';
+                } else {
+                    next.directorPreset = s.regularDirectorPreset || { ...NEW_CHAT_PLAY.directorPreset };
+                    next.diceMode = s.regularDiceMode === 'instant' ? 'instant' : 'pool';
+                    next.progressionMode = s.regularProgressionMode === true;
+                }
+            }
+            if (prevMode === 'lorecodex' && nextMode !== 'lorecodex') {
+                // Non-destructive retention of lorecodexState across mode switches.
+                this.lorecodex.invalidatePool(s);
             }
             this.mainPromptSnapshots.delete(ctx.chatMetadata);
             if (switchingPlay) {
@@ -553,7 +612,14 @@ export class Director {
                 s.storyPoolReferenceKey = ''; s.storyPoolDate = '';
             }
         }
-        if (diceModeChanged && (this.busy || s.majorEvent || s.progression)) throw new Error('请先结束当前持续事件或事件推进，并等待主聊天生成结束后切换投掷方式');
+        if (lorecodexSubChanged) {
+            this.lorecodex.switchSubMode(ctx, s, next.lorecodexSubMode);
+            next.lorecodexBaselineOrder = s.lorecodexBaselineOrder;
+        } else if (lorecodexConfigChanged) {
+            this.lorecodex.invalidatePool(s);
+            this.invalidatePool(s);
+        }
+        if (diceModeChanged && (this.busy || s.majorEvent || s.progression || s.lorecodexEpisode)) throw new Error('请先结束当前持续事件、典籍剧情或事件推进，并等待主聊天生成结束后切换投掷方式');
         if (diceModeChanged) {
             this.cancelFill(); s.refillAttempt = null;
             if (['instant', 'pool'].includes(s.generationFailure?.target)) {
@@ -606,12 +672,14 @@ export class Director {
         return true;
     }
     invalidatePool(s) {
-        s.nextStoryPool = false; s.storyPoolGuideId = null; s.stagePoolGuideId = null;
+        s.nextStoryPool = false; s.storyPoolGuideId = null; s.stagePoolGuideId = null; s.lorecodexPoolGuideId = null;
+        if (s.lorecodexState) this.lorecodex.invalidatePool(s);
         // A changed source invalidates the batch. Drawing the last candidate does not.
         s.eventPool = []; s.poolGenerated = false; s.poolRefreshTurns = undefined; s.refillAttempt = null;
         if (s.majorEvent?.previousPool) s.majorEvent.previousPool = null;
     }
     poolExpired(ctx, s) {
+        if (s.lorecodexMode) return this.lorecodex.isPoolExpired(ctx, s);
         return !s.storyMode && !s.pendingEvent && s.eventPoolGenerationTurn != null &&
             assistantTurns(ctx.chat) !== s.eventPoolGenerationTurn;
     }
@@ -621,6 +689,7 @@ export class Director {
         this.invalidatePool(s);
     }
     decision(ctx, s) {
+        if (s.lorecodexMode) return this.lorecodex.decision(ctx, s);
         const turn = assistantTurns(ctx.chat);
         const signature = [turn,s.fixedRoundEnabled,s.fixedRoundProgress,s.fixedRoundInterval,s.triggerProbability].join('/');
         if (s.nextDecision?.signature !== signature) {
@@ -638,10 +707,11 @@ export class Director {
     }
     advanceTrack(ctx, s, cycle, message, id, key, ended = false, evaluated = null) {
         const t = activeTrack(s);
-        if (!t || !(cycle.storyId === t.id || cycle.majorId === t.id ||
+        if (!t || !(cycle.storyId === t.id || cycle.lorecodexId === t.id || cycle.majorId === t.id ||
             (cycle.progressionId === t.id && cycle.progressionStage === t.stageIndex))) return;
-        const slot = t === s.storyEpisode ? 'storyEpisode' : t === s.majorEvent ? 'majorEvent' : 'progression';
+        const slot = t === s.storyEpisode ? 'storyEpisode' : t === s.lorecodexEpisode ? 'lorecodexEpisode' : t === s.majorEvent ? 'majorEvent' : 'progression';
         const before = evaluated?.before ?? structuredClone({ ...t, previousPool: undefined });
+        const lorecodexBefore = evaluated?.lorecodexBefore ?? (slot === 'lorecodexEpisode' ? this.lorecodex.snapshotBeforeTurn(s, id, key) : null);
         const previous = s.lastEventTurn;
         const result = evaluated?.result ?? recordFloor(t, id, message, key, ended);
         if (!result) {
@@ -649,7 +719,7 @@ export class Director {
             return;
         }
         const { marker, finished } = result;
-        s.lastEventTurn = { id, key, slot, before, finished, cycle: structuredClone(cycle),
+        s.lastEventTurn = { id, key, slot, before, ...(lorecodexBefore ? { lorecodexBefore } : {}), finished, cycle: structuredClone(cycle),
             closing: finished || (previous?.key === key && previous.closing) };
         if (marker) persistReply(this, ctx, id, message);
         this.trace('推进计数', 'success', '已记入有效正文楼层。', { replyFloor: id, previousTurns: t.turns - 1, turns: t.turns, duration: t.duration, characters: progressLength(message) });
@@ -662,6 +732,10 @@ export class Director {
         if (t === s.storyEpisode) {
             cycle.storyHistory = this.story.recordHistory(ctx, s, t, id, finished ? '已结束' : '进行中');
             if (finished) this.story.clear(ctx, s, reason, !s.nextStoryPool);
+        } else if (t === s.lorecodexEpisode) {
+            cycle.lorecodexHistory = this.lorecodex.recordHistory(ctx, s, t, id, finished ? '已结束' : '进行中');
+            this.lorecodex.onFloorProgress(ctx, s, t, id, key, message, finished);
+            if (finished) this.lorecodex.clear(ctx, s, reason);
         } else if (t === s.majorEvent) {
             t.started = true; delete t.previousPool;
             t.remaining = Math.max(1, t.duration - t.turns);
@@ -686,7 +760,7 @@ export class Director {
     replayTurn(ctx, s, message, id, generated) {
         const turn = s.lastEventTurn;
         if (!turn || turn.id !== id || !validFloor(message, true)) return false;
-        const { key, slot, before } = turn;
+        const { key, slot, before, lorecodexBefore } = turn;
         if (progressLength(message) < MIN_PROGRESS_LENGTH) {
             this.cleanShortReply(ctx, id, message, before);
             return false;
@@ -699,15 +773,21 @@ export class Director {
         if (!check) return false;
         bindReply(message, key, true);
         if (check.finished !== turn.finished) {
+            if (slot === 'lorecodexEpisode' && lorecodexBefore) {
+                this.lorecodex.rollbackTurn(ctx, s, lorecodexBefore);
+            }
             this.cancelFill();
             this.invalidatePool(s);
             s.pendingEvent = null;
             s.nextDecision = null;
             s[slot] = track;
             s.cycles[key] = cycle;
-            this.advanceTrack(ctx, s, cycle, message, id, key, true, { before, result: check });
+            this.advanceTrack(ctx, s, cycle, message, id, key, true, { before, lorecodexBefore, result: check });
         } else if (slot === 'storyEpisode') {
             this.story.recordHistory(ctx, s, track, id, check.finished ? '已结束' : '进行中');
+        } else if (slot === 'lorecodexEpisode') {
+            const updated = this.lorecodex.recordHistory(ctx, s, track, id, check.finished ? '已结束' : '进行中');
+            if (s.cycles[key]) s.cycles[key].lorecodexHistory = updated;
         }
         if (check.marker && turn.finished === check.finished) persistReply(this, ctx, id, message);
         this.save(ctx, s, { messages: true });
@@ -716,14 +796,14 @@ export class Director {
     consumeGuide(s, cycle) {
         if (!cycle.guideId || s.discussion.guide?.id !== cycle.guideId) return;
         s.discussion.lastUsed = '已使用'; s.discussion.guide = null;
-        if (s.stagePoolGuideId === cycle.guideId || s.storyPoolGuideId === cycle.guideId) this.invalidatePool(s);
+        if (s.stagePoolGuideId === cycle.guideId || s.storyPoolGuideId === cycle.guideId || s.lorecodexPoolGuideId === cycle.guideId) this.invalidatePool(s);
     }
     restoreTrack(messageId, notified = false, beforeReply = false) {
         const ctx = this.context(), s = this.state(ctx), t = activeTrack(s);
         if (!s?.enabled || !t || (this.busy && !notified && !beforeReply)) return false;
         let changed = false;
         const stages = s.cycles;
-        const matches = c => c && (c.storyId === t.id || c.majorId === t.id ||
+        const matches = c => c && (c.storyId === t.id || c.lorecodexId === t.id || c.majorId === t.id ||
             (c.progressionId === t.id && c.progressionStage === t.stageIndex));
         for (let i = t.nextFloor; i < (messageId == null ? ctx.chat.length : messageId + 1); i++) {
             if (i < t.nextFloor) continue;
@@ -747,7 +827,7 @@ export class Director {
                 if (s.pendingEvent?.cycleKey === key) s.pendingEvent = null;
             }
             const stage = t.stageIndex;
-            this.advanceTrack(ctx, s, c || { storyId: t.id }, m, i, floorKey, confirmed);
+            this.advanceTrack(ctx, s, c || (t === s.lorecodexEpisode ? { lorecodexId: t.id } : { storyId: t.id }), m, i, floorKey, confirmed);
             this.trace('楼层恢复', 'success', '已根据保存的正文恢复推进。', { floor: i, characters: progressLength(m), turns: t.turns });
             changed = true;
             if (t.stageIndex !== stage || t.awaitingNext) break;
@@ -768,6 +848,7 @@ export class Director {
         return changed;
     }
     eventInjection(event, s, ctx, remind = false) {
+        if (s.lorecodexMode && s.lorecodexEpisode) return this.lorecodex.injection(event, s, ctx, remind);
         if (s.storyMode && s.storyEpisode) return [event?.storyContinuation ? '' : hiddenPrompt(event, s.directorPreset, ctx), storyInjection(s.storyEpisode, event?.storyContinuation === true), endingPrompt(s.storyEpisode, remind)].filter(Boolean).join('\n\n');
         if (s.majorEvent) {
             const track = s.majorEvent;
@@ -849,7 +930,7 @@ export class Director {
         return this.clearProgression(ctx, s);
     }
     beginMajor(ctx, s, event) {
-        if (s.storyMode || s.diceMode === 'instant' || event?.instant || s.progressionMode || s.majorEvent || !event) return false;
+        if (s.storyMode || s.lorecodexMode || s.diceMode === 'instant' || event?.instant || s.progressionMode || s.majorEvent || !event) return false;
         const ordinary = event.severity !== 'major';
         if (event.severity === 'flash' || (ordinary && !event.duration && !event.core && !event.development && !event.closing)) return false;
         const duration = episodeLength(s, event, ordinary ? 2 : s.majorEventTurns);
@@ -958,8 +1039,13 @@ export class Director {
         catch (error) { this.fail(error); return Promise.resolve(false); }
         if (!s?.enabled || (this.requireSetup && !this.requireSetup()) || (!replace && !s.headerPreset?.nativePresetName)) return Promise.resolve(false);
         if (!replace && !draw && s.discussion.guide && !s.pendingEvent && !activeTrack(s) &&
-            !this.refillBlocked(s, 'pool', 'story', 'instant', 'guide')) return this.discussion?.prepareGuide();
+            !this.refillBlocked(s, 'pool', 'story', 'lorecodex', 'instant', 'guide')) return this.discussion?.prepareGuide();
         if (s.storyMode) return this.story.prepare({ replace, manual: replace, draw: draw || !replace, avoid });
+        if (s.lorecodexMode) {
+            if (!replace && !draw && !s.pendingEvent && !activeTrack(s) && s.diceMode !== 'instant' && !this.decision(this.context(), s).triggered)
+                return Promise.resolve(false);
+            return this.lorecodex.prepare({ replace, manual: replace, draw: draw || !replace, avoid });
+        }
         if (!replace && !draw) {
             if (s.pendingEvent || activeTrack(s) || s.diceMode === 'instant') return Promise.resolve(false);
             if (s.progressionMode ? !s.progression?.awaitingNext : !this.decision(this.context(),s).triggered) return Promise.resolve(false);
@@ -972,7 +1058,7 @@ export class Director {
         try { ctx = this.context(); s = this.state(ctx); }
         catch (e) { this.fail(e); return false; }
         if (!replace && !s?.headerPreset?.nativePresetName) return false;
-        if (s?.storyMode) return false;
+        if (s?.storyMode || s?.lorecodexMode) return false;
         if (this.disposed || !s?.enabled || this.busy || this.fill) {
             this.trace('事件池生成', 'skip', '当前聊天未开启、主生成进行中或已有副 AI 请求；本次未生成。', {}, s?.owner, ''); return false;
         }
@@ -1136,7 +1222,7 @@ export class Director {
             s.cycles[anchorKey]?.status === 'consumed' ? this.makeId() : anchorKey);
         if (run.repeat) {
             const { before, slot, closing, cycle: original } = run.repeat;
-            const replayState = { ...s, majorEvent:null, storyEpisode:null, progression:null, [slot]:before };
+            const replayState = { ...s, majorEvent:null, storyEpisode:null, lorecodexEpisode:null, progression:null, [slot]:before };
             const cycle = s.cycles[key] = structuredClone(original);
             cycle.injection = this.eventInjection(cycle.event, replayState, ctx, closing);
         }
@@ -1158,7 +1244,7 @@ export class Director {
             if (s.pendingEvent && !s.pendingEvent.cycleKey && (!s.progressionMode || s.pendingEvent.confirmed)) {
                 event = s.pendingEvent.event; guideId = s.pendingEvent.guideId || null;
                 this.trace('事件选择', 'success', '使用“立即掷骰”提前选好的待用事件。');
-            } else if (!s.majorEvent && !s.storyMode && !s.progressionMode && s.diceMode !== 'instant') {
+            } else if (!s.majorEvent && !s.storyMode && !s.lorecodexMode && !s.progressionMode && s.diceMode !== 'instant') {
                 const { roll, triggered } = this.decision(ctx, s);
                 this.trace(s.fixedRoundEnabled ? '固定回合判定' : '随机判定', triggered ? 'success' : 'skip', s.fixedRoundEnabled
                     ? (triggered ? '已到固定触发回合，随机选择一个候选事件。' : '尚未到固定触发回合，本轮不自动抽取。')
@@ -1180,12 +1266,14 @@ export class Director {
                 if (!event.instant) s.eventPool = s.eventPool.filter(e => e.id !== event.id);
                 this.beginMajor(ctx, s, event);
                 s.pendingEvent = { cycleKey: key, event, guideId, majorId: s.majorEvent?.id || null,
-                    confirmed: true, progressionId: s.progression?.id || null, storyId: s.storyEpisode?.id || null };
+                    confirmed: true, progressionId: s.progression?.id || null, storyId: s.storyEpisode?.id || null,
+                    lorecodexId: s.lorecodexEpisode?.id || null };
             }
             if (!event && s.majorEvent) event = majorTurnEvent(s.majorEvent);
             if (!event && s.progression?.started && !s.progression.awaitingNext) event = progressionTurnEvent(s.progression);
             if (!event && s.storyEpisode) event = { ...s.storyEpisode.event, id: `${s.storyEpisode.id}:ongoing`, storyContinuation: true };
-            const injection = event ? (s.majorEvent || s.progression || s.storyEpisode ? this.eventInjection(event, s, ctx) : pendingInjection || hiddenPrompt(event, s.directorPreset, ctx)) : '';
+            if (!event && s.lorecodexEpisode) event = { ...s.lorecodexEpisode.event, id: `${s.lorecodexEpisode.id}:ongoing`, lorecodexContinuation: true };
+            const injection = event ? (s.majorEvent || s.progression || s.storyEpisode || s.lorecodexEpisode ? this.eventInjection(event, s, ctx) : pendingInjection || hiddenPrompt(event, s.directorPreset, ctx)) : '';
             if (s.pendingEvent?.event.id === event?.id && event) s.pendingEvent.injection = injection;
             if (event) this.trace('事件绑定', 'success', '已选定一个事件并生成本轮隐藏提示词。', { characters: injection.length });
             cycle = s.cycles[key] = { event, injection, guideId, status: 'pending', createdAt: this.now(),
@@ -1193,7 +1281,8 @@ export class Director {
                 progressionId: event ? s.progression?.id || null : null,
                 progressionStage: event ? s.progression?.stageIndex ?? null : null,
                 storyId: event ? s.storyEpisode?.id || null : null,
-                fixedRound: !event?.majorContinuation && !s.storyMode && s.diceMode !== 'instant' && !s.progressionMode && s.fixedRoundEnabled, fixedInterval: s.fixedRoundInterval };
+                lorecodexId: event ? s.lorecodexEpisode?.id || null : null,
+                fixedRound: !event?.majorContinuation && !s.storyMode && !s.lorecodexMode && s.diceMode !== 'instant' && !s.progressionMode && s.fixedRoundEnabled, fixedInterval: s.fixedRoundInterval };
             this.save(ctx, s);
         } else {
             // An empty reroll can remove the side event from a stopped turn.
@@ -1220,6 +1309,13 @@ export class Director {
             if (cycle.status === 'pending' && !cycle.event && s.storyEpisode) {
                 cycle.event = s.pendingEvent?.event || { ...s.storyEpisode.event, id: `${s.storyEpisode.id}:ongoing`, storyContinuation: true };
                 cycle.injection = this.eventInjection(cycle.event, s, ctx); cycle.storyId = s.storyEpisode.id;
+                cycle.guideId = s.pendingEvent?.guideId || null;
+                if (s.pendingEvent) s.pendingEvent.cycleKey = key;
+                this.save(ctx, s);
+            }
+            if (cycle.status === 'pending' && !cycle.event && s.lorecodexEpisode) {
+                cycle.event = s.pendingEvent?.event || { ...s.lorecodexEpisode.event, id: `${s.lorecodexEpisode.id}:ongoing`, lorecodexContinuation: true };
+                cycle.injection = this.eventInjection(cycle.event, s, ctx); cycle.lorecodexId = s.lorecodexEpisode.id;
                 cycle.guideId = s.pendingEvent?.guideId || null;
                 if (s.pendingEvent) s.pendingEvent.cycleKey = key;
                 this.save(ctx, s);
@@ -1260,6 +1356,7 @@ export class Director {
         const pending = s.pendingEvent && (!s.progressionMode || s.pendingEvent.confirmed) ? s.pendingEvent : null;
         const current = cycle?.event && (cycle.status !== 'consumed' || REPLAY.has(run.type)) ? cycle : pending
             || (s.storyEpisode ? { event: s.storyEpisode.event, injection: this.eventInjection({ storyContinuation: true }, s, ctx) } : null)
+            || (s.lorecodexEpisode ? { event: s.lorecodexEpisode.event, injection: this.eventInjection({ lorecodexContinuation: true }, s, ctx) } : null)
             || (s.progression?.started && !s.progression.awaitingNext ? { event: progressionTurnEvent(s.progression), injection: this.eventInjection(progressionTurnEvent(s.progression), s, ctx) } : null)
             || (s.majorEvent ? { event: majorTurnEvent(s.majorEvent), injection: this.eventInjection(majorTurnEvent(s.majorEvent), s, ctx) } : null);
         return { owner: s.owner, metadata: ctx.chatMetadata, enabled: s.enabled, run: live ? run : null,
@@ -1371,7 +1468,7 @@ export class Director {
                 return;
             }
         }
-        const linked = track && c && (c.storyId === track.id || c.majorId === track.id ||
+        const linked = track && c && (c.storyId === track.id || c.lorecodexId === track.id || c.majorId === track.id ||
             (c.progressionId === track.id && c.progressionStage === track.stageIndex));
         const floorStart = c?.floorStart;
         const followsAnchor = Number.isInteger(floorStart) && id >= floorStart &&
@@ -1418,7 +1515,7 @@ export class Director {
         bindReply(m, run.cycleKey, !m.gen_finished && confirmedByEnd);
         if (c.status !== 'consumed') {
             if (!replay) delete s.lastEventTurn;
-            if (!s.storyMode && (!replay || c.event)) {
+            if (!s.storyMode && !s.lorecodexMode && (!replay || c.event)) {
                 delete s.nextDecision;
                 if (!s.pendingEvent || s.pendingEvent.confirmed || c.event) {
                     if (!s.progression?.awaitingNext && (this.fill?.kind === 'pool')) this.cancelFill();
@@ -1430,14 +1527,19 @@ export class Director {
             if (c.fixedRound && s.fixedRoundEnabled && c.fixedInterval === s.fixedRoundInterval) {
                 s.fixedRoundProgress = (s.fixedRoundProgress + 1) % s.fixedRoundInterval;
             }
-            if (c.event) { c.event.status = 'consumed'; if (!c.event.majorContinuation && !c.event.progressionContinuation && !c.event.storyContinuation) s.recentEvent = { ...c.event }; }
+            if (c.event) { c.event.status = 'consumed'; if (!c.event.majorContinuation && !c.event.progressionContinuation && !c.event.storyContinuation && !c.event.lorecodexContinuation) s.recentEvent = { ...c.event }; }
 
             this.consumeGuide(s, c);
             if (s.pendingEvent?.cycleKey === run.cycleKey && (!s.progressionMode
                 || (s.pendingEvent.confirmed && s.pendingEvent.event.id === c.event?.id))) s.pendingEvent = null;
+            if (s.lorecodexMode && !s.lorecodexEpisode && !replay) {
+                this.lorecodex.onBlankTurnCompleted(ctx, s, m, Number(messageId), run.cycleKey);
+            }
             this.advanceTrack(ctx, s, c, m, Number(messageId), run.cycleKey, confirmedByEnd);
         } else if (replay && replaced && c.storyHistory && progressLength(m) >= MIN_PROGRESS_LENGTH) {
             this.story.writeHistory(ctx, s, Number(messageId), c.storyHistory);
+        } else if (replay && replaced && c.lorecodexHistory && progressLength(m) >= MIN_PROGRESS_LENGTH) {
+            this.lorecodex.writeHistory(ctx, s, Number(messageId), c.lorecodexHistory);
         }
         if (this.diagnosticRun) this.diagnosticRun.consumed = true;
         this.trace('主 AI 回复完成', 'success', c.event ? '收到完整回复，本轮事件已使用；这不代表模型一定遵循了事件。' : '收到完整回复，本轮没有事件。');
@@ -1452,7 +1554,7 @@ export class Director {
             // MESSAGE_RECEIVED can precede GENERATION_ENDED. The queue waits for the host.
             if (this.requireSetup && !this.requireSetup()) return;
             const s = this.state();
-            if (s?.discussion.guide && !s.pendingEvent && !this.refillBlocked(s, 'pool', 'story', 'instant', 'guide')) {
+            if (s?.discussion.guide && !s.pendingEvent && !this.refillBlocked(s, 'pool', 'story', 'lorecodex', 'instant', 'guide')) {
                 void this.discussion?.prepareGuide();
             } else void this.refill();
         });
@@ -1461,7 +1563,7 @@ export class Director {
         const ctx = this.context(), s = this.state(ctx), track = activeTrack(s);
         const cycle = s?.cycles[run.cycleKey];
         const linked = cycle && Number.isInteger(cycle.floorStart) &&
-            (cycle.storyId === track?.id || cycle.majorId === track?.id ||
+            (cycle.storyId === track?.id || cycle.lorecodexId === track?.id || cycle.majorId === track?.id ||
                 (cycle.progressionId === track?.id && cycle.progressionStage === track?.stageIndex));
         if (!s?.enabled || !track || (!linked && !track.turns)) return false;
         const startFloor = linked ? cycle.floorStart : Math.max(run.initialLength, track.nextFloor);
@@ -1583,11 +1685,13 @@ export class Director {
         if (reason === 'swipe-delete') {
             // The selected body can still be the deleted swipe here. Both hosts
             // notify MESSAGE_SWIPED after the replacement has been applied.
-            this.story.deleteSwipe(ctx, s, messageId);
+            if (s.lorecodexMode) this.lorecodex.deleteSwipe(ctx, s, messageId);
+            else this.story.deleteSwipe(ctx, s, messageId);
             this.save(ctx, s, { hostSaving: true });
             return;
         }
         if (reason === 'edit') {
+            if (s.lorecodexMode) this.lorecodex.reconcileAndRollback(ctx, s, 'edit', Number(messageId));
             const activeKey = this.run?.metadata === ctx.chatMetadata && !this.run.completed && !this.run.stopped;
             if (ctx.chat[messageId]?.is_user && !activeKey) {
                 const marker = floorMarker(ctx.chat[messageId]);
@@ -1601,7 +1705,10 @@ export class Director {
         }
         const t = activeTrack(s);
         const replaying = this.run && !this.run.completed && !this.run.stopped && REPLAY.has(this.run.type) && this.run.metadata === ctx.chatMetadata;
-        if (!(reason === 'delete' && replaying)) this.story.reconcileHistory(ctx, s, reason, Number(messageId));
+        if (!(reason === 'delete' && replaying)) {
+            if (s.lorecodexMode) this.lorecodex.reconcileAndRollback(ctx, s, reason, Number(messageId), details);
+            else this.story.reconcileHistory(ctx, s, reason, Number(messageId));
+        }
         if (reason === 'swipe' && s.lastEventTurn?.id === Number(messageId) && Number(messageId) === ctx.chat.length - 1) {
             if (replaying) this.receive(messageId, this.run.type);
             else {
@@ -1678,7 +1785,7 @@ export class Director {
         if (pending) {
             pending.event.status = 'discarded';
                 const cycle = s.cycles[pending.cycleKey];
-            if (cycle && cycle.status !== 'consumed') { cycle.event = null; cycle.injection = ''; cycle.guideId = null; cycle.majorId = null; cycle.progressionId = null; }
+            if (cycle && cycle.status !== 'consumed') { cycle.event = null; cycle.injection = ''; cycle.guideId = null; cycle.majorId = null; cycle.progressionId = null; cycle.lorecodexId = null; }
             s.pendingEvent = null;
         }
         this.runAbortCleanup?.(); this.runAbortCleanup = null;
@@ -1705,6 +1812,10 @@ export class Director {
         if (this.state()?.majorEvent?.started) return false;
         if (this.state()?.progression?.started) return this.rerollStage();
         if (this.state()?.storyMode) return this.story.roll(true);
+        if (this.state()?.lorecodexMode) {
+            if (this.state()?.diceMode === 'instant') return this.lorecodex.prepareInstant({ refresh: true, draw: true });
+            return this.lorecodex.roll(true);
+        }
         const ctx = this.context(), s = this.state(ctx);
         if (s?.diceMode === 'instant') return this.rollInstant();
         if (!s || this.disposed || this.busy || this.fill) return false;
@@ -1744,6 +1855,7 @@ export class Director {
         if (current?.event !== avoid || (proposal ? s.discussion.proposal !== proposal : this.fill)) return null;
         delete s.lastEventTurn;
         if (s.storyEpisode) this.story.clear(ctx, s, '主动更换剧情');
+        else if (s.lorecodexEpisode) this.lorecodex.clear(ctx, s, '主动更换典籍剧情');
         else if (s.progression) this.clearProgression(ctx, s, { reason: '主动更换事件' });
         else this.clearMajor(ctx, s, { reason: '主动更换事件' });
         this.invalidatePool(s);
@@ -1751,9 +1863,9 @@ export class Director {
 
         this.save(ctx, s);
         // The abandoned event belongs to this request only, never to the chat preferences.
-        const ready = await this.refill(s.storyMode || !!proposal, { draw: true, avoid });
+        const ready = await this.refill(s.storyMode || s.lorecodexMode || !!proposal, { draw: true, avoid });
         if (!ready || this.context().chatMetadata !== ctx.chatMetadata) return false;
-        return s.storyMode ? true : this.rollNow({ allowPrepare: false });
+        return (s.storyMode || s.lorecodexMode) ? true : this.rollNow({ allowPrepare: false });
     }
     // Commands are shared by the dock, the window and the settings drawer.
     perform(action) {
@@ -1764,11 +1876,11 @@ export class Director {
             if (track) return this.replaceRunningEvent(this.context(), s, track);
         }
         switch (action) {
-            case 'end-major': return s?.storyMode ? this.story.end() : s?.progression ? this.endProgression() : this.endMajor();
+            case 'end-major': return s?.storyMode ? this.story.end() : s?.lorecodexMode ? this.lorecodex.end() : s?.progression ? this.endProgression() : this.endMajor();
             case 'story-index': return this.story.prepare({ replace: true, manual: true, rebuild: true, indexOnly: true });
             case 'retry': return this.retryGeneration();
             case 'roll': case 'reroll':
-                return s?.pendingEvent || s?.storyEpisode || s?.progression?.started ? this.reroll() : this.rollNow();
+                return s?.pendingEvent || s?.storyEpisode || s?.lorecodexEpisode || s?.progression?.started ? this.reroll() : this.rollNow();
             case 'prepare-pool': case 'regenerate-pool': case 'generate': return this.regeneratePool();
             default: return false;
         }
@@ -1784,12 +1896,19 @@ export class Director {
         if (s.storyMode) {
             return this.story.prepare({ replace: true, manual: true, draw: true, reroll: true, avoid: pending.event });
         }
+        if (s.lorecodexMode) {
+            return this.lorecodex.prepare({ replace: true, manual: true, draw: true, reroll: true, avoid: pending.event });
+        }
         const ready = await this.refill(true, { draw: true, avoid: pending.event });
         if (!ready || this.context().chatMetadata !== ctx.chatMetadata || this.state()?.pendingEvent !== pending) return false;
         return this.reroll();
     }
     async rollNow({ enable = false, allowPrepare = true } = {}) {
         if (this.state()?.storyMode) return this.story.roll();
+        if (this.state()?.lorecodexMode) {
+            if (this.state()?.diceMode === 'instant') return this.lorecodex.prepareInstant({ draw: true });
+            return this.lorecodex.roll();
+        }
         this.trace('手动掷骰', 'info', '用户点击立即掷骰；这里只准备事件，要正常发送消息才会注入。', {}, undefined, '');
         const ctx = this.context(), s = this.state(ctx);
         if (s?.diceMode === 'instant') return this.rollInstant();
@@ -1823,7 +1942,8 @@ export class Director {
     async prepareInstant({ refresh = false, draw = true } = {}) {
         const ctx = this.context(), s = this.state(ctx);
         if (!s?.enabled || this.disposed || this.busy || this.fill) return false;
-        if (s.majorEvent || s.progression) throw new Error('请先结束当前持续事件或事件推进，再投掷即时情境事件');
+        if (s.majorEvent || s.progression || s.lorecodexEpisode) throw new Error('请先结束当前持续事件、典籍剧情或事件推进，再投掷即时情境事件');
+        if (s.lorecodexMode) return this.lorecodex.prepareInstant({ refresh, draw });
         const settings = structuredClone(s), contextKey = instantContextKey(ctx);
         // Keep instant candidates only for an explicitly confirmed plot brief.
         settings.eventPool = []; settings.cycles = {}; settings.majorEvent = null; settings.progression = null;
@@ -1891,7 +2011,7 @@ export class Director {
     }
     dispose() { this.disposed = true; this.runAbortCleanup?.(); this.runAbortCleanup = null; this.discussion?.cancel(); this.cancelFill(); this.clear(); this.run = null; this.mainPromptSnapshots = new WeakMap(); }
 }
-import { activePreset, generatorText, injectionText, normalizePreset, STORY_PRESET } from './presets.js';
+import { activePreset, generatorText, injectionText, normalizePreset, STORY_PRESET, LORECODEX_PRESET } from './presets.js';
 import { crisisRule, removeUnusedCrises, addPlotBrief } from './crises.js';
 import { activeHeader, normalizeHeader, headerMessages, pendingHeader, pinHeader } from './headers.js';
 import { discussionState } from './discussion-state.js';
@@ -1901,6 +2021,7 @@ import { doupoCard, linked } from './doupo.js';
 import { progressionFocus, progressionPoolInstruction, progressionInjection, progressionTurnEvent } from './progression.js';
 import { instantEventInstruction, instantContextKey } from './instant-events.js';
 import { StoryMode } from './story-mode.js';
+import { LoreCodexMode } from './lorecodex-mode.js';
 import { storyInjection } from './story-worldbook.js';
 import { generationLimit } from './request-limits.js';
 import { GenerationError, describeFailure, generationFailureSummary, parseGenerationJSON, readGenerationText } from './generation-errors.js';

@@ -24,7 +24,8 @@ export function episodeLength(s, event, fallback) {
 }
 
 export function durationGuide(state) {
-    const range = state.storyMode ? '常规剧情 6～12、重大剧情 12～20、重大危机 15～25'
+    const range = state.lorecodexMode ? '卷间微火花 flash 固定 1、常规插曲 2～5、原典节点 6～14、重大危机 10～20'
+        : state.storyMode ? '常规剧情 6～12、重大剧情 12～20、重大危机 15～25'
         : state.progressionMode ? '命轨起始方向用一轮引入，后续每段 3～8，重大危机 8～15'
         : '瞬时 flash 固定 1、普通持续 2～5、重大事件 6～12、重大危机 8～15';
     return '每项填正整数 duration，按有效 AI 回复回合估计自然篇幅。参考：' + range +

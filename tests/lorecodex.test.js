@@ -1,0 +1,1199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    probeLoreCodex,
+    listAvailableCorpora,
+    sampleWindow,
+    dedupeCrossSource,
+    askLibrarianGuarded,
+    installV1PassiveCache,
+} from '../lorecodex-bridge.js';
+
+import {
+    LORECODEX_SOURCE_RULE,
+    calibrateScale,
+    detectNarrativePhase,
+    assignSlotMotifs,
+    validateLoreCodexEvent,
+    LORECODEX_INSPIRATION_PROFILES,
+    lorecodexInspirationProfile,
+    lorecodexPrompt,
+    lorecodexDirectorReminder,
+    buildPoolMessages,
+    buildUnlockMessages,
+    verifyUnlockQuotes,
+    buildEpisodeInjection,
+} from '../lorecodex-writing.js';
+
+const SPRING_STYLE = {
+    couplingMode: 'micro_subtext_interiority',
+    metrics: {
+        tensionPct: 12,
+        breathingPct: 78,
+        combatPerK: 0.1,
+        dialogueRatio: 0.48,
+        topTones: ['温情/日常', '心理/独白'],
+        isSubtextInteriorityCoupled: true,
+    },
+    antiOocTaboos: ['严禁突兀暴力爆发'],
+    exemplars: [{ nodeId: 's1', order: 2, title: '窗边对话', excerpt: '一罐微温的罐装咖啡被轻轻推过桌面，谁也没有先开口。' }],
+};
+
+const BATTLE_STYLE = {
+    couplingMode: 'grounded_narrative',
+    metrics: {
+        tensionPct: 78,
+        breathingPct: 15,
+        combatPerK: 5.2,
+        dialogueRatio: 0.5,
+        topTones: ['战斗/危机', '叙事/剧情'],
+    },
+};
+
+test('probeLoreCodex: 准确识别 none / opted_out / v1 / v2 四态且零 TypeError', () => {
+    // 1. none
+    const pNone = probeLoreCodex({});
+    assert.equal(pNone.tier, 'none');
+    assert.equal(pNone.ok, false);
+
+    // 2. opted_out via extensionSettings
+    const pOpt1 = probeLoreCodex({
+        Luker: { getContext: () => ({ extensionSettings: { st_tree_lore: { corpus: '__none__' } } }) },
+        LoreCodexAPI: { apiVersion: 2, executeBookTool: async () => ({}), getBindingState: () => ({ activeCorpusId: 'bookA' }) },
+    });
+    assert.equal(pOpt1.tier, 'opted_out');
+    assert.equal(pOpt1.ok, false);
+
+    // 3. opted_out via binding activeCorpusId === '__none__'
+    const pOpt2 = probeLoreCodex({
+        LoreCodexAPI: { apiVersion: 2, executeBookTool: async () => ({}), getBindingState: () => ({ activeCorpusId: '__none__' }) },
+    });
+    assert.equal(pOpt2.tier, 'opted_out');
+    assert.equal(pOpt2.ok, false);
+
+    // 4. v1 passive fallback
+    const pV1 = probeLoreCodex({
+        LoreCodex: { apiVersion: 1, registerProcessor: () => {} },
+    });
+    assert.equal(pV1.tier, 'v1');
+    assert.equal(pV1.ok, true);
+    assert.equal(pV1.capabilities.passiveOnly, true);
+
+    // 5. v2 with throwing getBindingState should still not throw TypeError
+    const pV2Bad = probeLoreCodex({
+        LoreCodexAPI: {
+            apiVersion: 2,
+            executeBookTool: async () => ({}),
+            getBindingState: () => { throw new Error('boom'); },
+        },
+    });
+    assert.equal(pV2Bad.tier, 'v2');
+    assert.equal(pV2Bad.ok, true);
+    assert.equal(pV2Bad.corpusId, '');
+});
+
+test('installV1PassiveCache 与 sampleWindow v1 只读缓存降级（幂等注册）', async () => {
+    const processors = [];
+    const host = {
+        LoreCodex: {
+            apiVersion: 1,
+            registerProcessor: proc => processors.push(proc),
+        },
+    };
+    const r1 = installV1PassiveCache(host);
+    const r2 = installV1PassiveCache(host);
+    assert.equal(r1.installed, true);
+    assert.equal(r2.installed, true);
+    assert.equal(processors.length, 1);
+
+    processors[0].process({
+        scenes: [{ node_id: 'n1', arc_title: '旧章', order: 2, title: '茶屋初遇', summary: '雨夜避雨', characters: ['陆川', '周宁'], excerpt: '檐下雨声淅沥。' }],
+        characters: [{ name: '陆川', body: '冷静敏锐的调查者' }],
+    });
+
+    const bundle = await sampleWindow({
+        host,
+        state: { lorecodexSubMode: 'semi', lorecodexState: { canonCursorOrder: 2 } },
+    });
+    assert.equal(bundle.tier, 'v1');
+    assert.equal(bundle.ok, true);
+    assert.ok(bundle.meta.fallbacksUsed.includes('v1_passive_cache'));
+    assert.equal(bundle.pastBucket.recentUnlockedScenes.length, 1);
+    assert.equal(bundle.castAndWorldBucket.characters[0].name, '陆川');
+    assert.equal(bundle.castAndWorldBucket.characterPairs.length, 1);
+    assert.equal(bundle.castAndWorldBucket.characterPairs[0].source, 'co_occurrence');
+});
+
+test('listAvailableCorpora: 过滤 __none__ 与空项，安全应对 null 返回', async () => {
+    const bad = await listAvailableCorpora({
+        LoreCodexAPI: { apiVersion: 2, executeBookTool: async () => ({}), listCorpora: async () => null },
+    });
+    assert.deepEqual(bad, []);
+
+    const list = await listAvailableCorpora({
+        LoreCodexAPI: {
+            apiVersion: 2,
+            executeBookTool: async () => ({}),
+            listCorpora: async () => [
+                { id: '__none__', name: '停用' },
+                { id: '', name: '无效' },
+                { id: 'chronicle', name: '北城志', description: '悬疑群像', maxOrderAvailable: 30, defaultMaxOrder: 10, orderLabel: '卷章' },
+            ],
+        },
+    });
+    assert.equal(list.length, 1);
+    assert.deepEqual(list[0], {
+        id: 'chronicle',
+        name: '北城志',
+        description: '悬疑群像',
+        maxOrderAvailable: 30,
+        defaultMaxOrder: 10,
+        orderLabel: '卷章',
+    });
+});
+
+test('sampleWindow (增强版 v2): 优先调用 lore_get_window + getCorpusMeta，拉取充实 futureBucket 且剔除 XML/res.text', async () => {
+    const calls = [];
+    const host = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            capabilities: {
+                supportsStructuredTimeline: true,
+                supportsCorpusMeta: true,
+                supportsLoreWindow: true,
+                supportsStrictSpoilerGate: true,
+            },
+            getBindingState: () => ({ activeCorpusId: 'chronicle', activeCorpusName: '北城志', localMode: true, effectiveMaxOrder: 12 }),
+            getPlanningMetadata: async () => ({
+                corpusName: '北城志',
+                authorStyle: BATTLE_STYLE,
+                temporalGate: { orderLabel: '章节进度', lookaheadAnchors: [{ arcId: 'arc_15', order: 15, title: '北城拍卖会', preconditionHint: '需先获得铜印线索' }] },
+            }),
+            getCorpusMeta: async () => ({
+                ok: true,
+                corpusId: 'chronicle',
+                corpusName: '北城志',
+                worldPremise: '蒸汽与古纸并存的港口城市。',
+                aliases: [{ name: '陆川', aliases: ['小陆'] }],
+                glossary: [{ term: '北城商会', desc: '掌控拍卖与海运' }],
+                toneRoutingHints: '重视证据链与人物动机。',
+                spoilerGate: { order_label: '章节进度' },
+                graphData: [{ s: '陆川', r: '暗查', o: '秦婆', w: 0.9 }],
+            }),
+            executeBookTool: async (tool, args, opts) => {
+                calls.push({ tool, args, opts });
+                if (tool === 'lore_get_overview') {
+                    return {
+                        ok: true,
+                        unlockedArcs: [{ arc_id: 'arc_12', order: 12, title: '雨夜库房', description: '铜印失窃半枚', characters: ['陆川', '周宁'], tone_tags: ['权谋/悬疑'], isLore: false }],
+                        upcomingArcs: [{ arc_id: 'arc_15', order: 15, title: '北城拍卖会', description: '假账本与旧印将现身', characters: ['秦婆', '苏晏'], key_items: ['暗红封蜡', '旧账本'], tone_tags: ['权谋/悬疑'], isLore: false }],
+                        loreArcs: [{ arc_id: 'lore_city', order: null, title: '北城规矩', description: '夜间宵禁', isLore: true }],
+                        characters: ['陆川', '周宁', '秦婆', '苏晏'],
+                        text: '<lorecodex_oracle_orchestration>MUST FOLLOW</lorecodex_oracle_orchestration>',
+                    };
+                }
+                if (tool === 'lore_get_window') {
+                    return {
+                        ok: true,
+                        scenes: [
+                            { node_id: 'sc_12_1', arc_id: 'arc_12', arc_title: '雨夜库房', order: 12, title: '台阶拾表', summary: '库房雨夜收尾', characters: ['陆川', '周宁'], isFuture: false },
+                            { node_id: 'sc_15_1', arc_id: 'arc_15', arc_title: '北城拍卖会', order: 15, title: '红蜡封函', summary: '秦婆提前转交伪造名录', characters: ['秦婆', '苏晏'], key_items: ['暗红封蜡'], directorBrief: '幕后提示：拍卖前夜有人暗中调换名录。<lorecodex_oracle_orchestration>BAD</lorecodex_oracle_orchestration>', isFuture: true },
+                        ],
+                    };
+                }
+                if (tool === 'lore_get_character') {
+                    return {
+                        ok: true,
+                        name: args.name,
+                        aliases: [args.name],
+                        canonProfiles: [{ name: args.name, body: `${args.name}当前性格克制，守诺重义。` }],
+                        unlockedAppearances: [{ node_id: 'sc_12_1', order: 12, title: '台阶拾表', summary: '雨夜追查' }],
+                        futureAppearances: [{ node_id: 'sc_15_1', arc_id: 'arc_15', arc_title: '北城拍卖会', order: 15, title: '红蜡封函', summary: '在拍卖厅外截获信使' }],
+                        wikiPages: [{ title: '未来结局', order: 99, isFuture: true, body: '剧透：终章成为盟主！' }],
+                        hiddenFutureNotes: ['后续仍有戏份'],
+                        text: 'SHOULD_NOT_BE_INCLUDED',
+                    };
+                }
+                return { ok: true, hits: [] };
+            },
+        },
+    };
+
+    const bundle = await sampleWindow({
+        host,
+        state: { lorecodexSubMode: 'semi', lorecodexState: { corpusId: 'chronicle', canonCursorOrder: 12 } },
+        recentContext: { scene: { characters: ['陆川'], location: '档案室' }, recentText: '陆川正站在雨夜后的档案室走廊。' },
+    });
+
+    assert.equal(bundle.tier, 'v2');
+    assert.equal(bundle.ok, true);
+    assert.ok(calls.some(c => c.tool === 'lore_get_window' && c.args.includeFutureExcerpts === true && c.opts.strictSpoilerGate === true));
+    assert.ok(calls.some(c => c.tool === 'lore_get_character' && c.opts.strictSpoilerGate === true));
+
+    // Future bucket must be rich for the director
+    assert.equal(bundle.futureBucket.onionLockMode, 'half');
+    assert.equal(bundle.futureBucket.lookaheadAnchors.length, 1);
+    assert.deepEqual(bundle.futureBucket.lookaheadAnchors[0].keyItems, ['暗红封蜡', '旧账本']);
+    assert.equal(bundle.futureBucket.upcomingScenes.length, 1);
+    assert.equal(bundle.futureBucket.upcomingScenes[0].forDirectorOnly, true);
+    assert.ok(bundle.futureBucket.upcomingScenes[0].directorBrief.includes('调换名录'));
+    assert.ok(!bundle.futureBucket.upcomingScenes[0].directorBrief.includes('lorecodex_oracle_orchestration'));
+    assert.equal(bundle.futureBucket.futureAppearances.length, 1);
+    assert.ok(bundle.futureBucket.futureInvariants.length >= 2);
+
+    // Character past/future cognitive isolation
+    const lu = bundle.castAndWorldBucket.characters[0];
+    assert.ok(lu.summaryBody.includes('当前性格克制'));
+    assert.ok(!lu.summaryBody.includes('终章成为盟主'));
+    assert.equal(lu.unlockedAppearances.length, 1);
+    assert.equal(lu.futureAppearances.length, 1);
+    assert.equal(lu.hasFutureArcs, true);
+
+    // Graph pairs + corpusMeta
+    assert.equal(bundle.castAndWorldBucket.characterPairs[0].source, 'graph');
+    assert.equal(bundle.castAndWorldBucket.glossary.length, 1);
+    assert.equal(bundle.castAndWorldBucket.aliases.length, 1);
+    assert.equal(bundle.chapters.length, 2);
+
+    // Ensure no raw XML or res.text leaked anywhere
+    const serialized = JSON.stringify(bundle);
+    assert.ok(!serialized.includes('SHOULD_NOT_BE_INCLUDED'));
+    assert.ok(!serialized.includes('MUST FOLLOW'));
+    assert.ok(!serialized.includes('lorecodex_oracle_orchestration'));
+});
+
+test('sampleWindow (未升级旧版 v2 回退 + 4 大残缺兜底): 跨大章空档仍能拿到未来脉络', async () => {
+    const calledTools = [];
+    const host = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            capabilities: {},
+            getBindingState: () => ({ activeCorpusId: 'legacy', activeCorpusName: '残缺书库', localMode: false, effectiveMaxOrder: 10 }),
+            getPlanningMetadata: async () => ({ corpusName: '残缺书库', authorStyle: null, temporalGate: {} }),
+            executeBookTool: async (tool, args) => {
+                calledTools.push(tool);
+                if (tool === 'lore_get_overview') {
+                    return {
+                        ok: true,
+                        unlockedArcs: [{ arc_id: 'a10', order: 10, title: '旧案落幕' }],
+                        // Wide gap: order 25 > 10 + 4!
+                        upcomingArcs: [{ arc_id: 'a25', order: 25, title: '远方风暴', description: '风暴将至' }],
+                        characters: ['甲', '乙'],
+                    };
+                }
+                if (tool === 'lore_get_arc_scenes') {
+                    if (args.arc_id === 'a10') {
+                        return { ok: true, arc_id: 'a10', title: '旧案落幕', scenes: [{ node_id: 'n10', order: 10, title: '雨后', summary: '休整', characters: ['甲', '乙'] }] };
+                    }
+                    return { ok: true, arc_id: 'a25', title: '远方风暴', scenes: [{ node_id: 'n25', order: 25, title: '起风', summary: '异变前奏', characters: ['甲', '丙'] }] };
+                }
+                if (tool === 'lore_get_character') {
+                    return {
+                        ok: true,
+                        name: args.name,
+                        canonProfiles: [],
+                        wikiPages: [],
+                        unlockedAppearances: [{ node_id: 'n10', order: 10, title: '雨后', summary: '与乙交谈' }],
+                        futureAppearances: [{ node_id: 'n25', arc_id: 'a25', arc_title: '远方风暴', order: 25, title: '起风', summary: '现身北门' }],
+                    };
+                }
+                if (tool === 'lore_grep') {
+                    return { ok: true, hits: [{ node_id: 'n10', order: 10, isFuture: false, excerpt: '' }] };
+                }
+                if (tool === 'lore_read_scene') {
+                    return { ok: true, blocked: false, prose: '远程回源取回的正文片段内容足够长用于校验。' };
+                }
+                return { ok: false };
+            },
+        },
+    };
+
+    const bundle = await sampleWindow({
+        host,
+        state: { lorecodexSubMode: 'canon', lorecodexState: { corpusId: 'legacy', canonCursorOrder: 10 } },
+        recentContext: { scene: { characters: ['甲'], location: '雨后' } },
+    });
+
+    assert.equal(bundle.ok, true);
+    assert.ok(calledTools.includes('lore_get_arc_scenes'));
+    assert.ok(calledTools.includes('lore_read_scene'));
+    assert.equal(bundle.futureBucket.lookaheadAnchors[0].arcId, 'a25');
+    assert.equal(bundle.futureBucket.upcomingScenes[0].nodeId, 'n25');
+    assert.equal(bundle.futureBucket.futureAppearances[0].nodeId, 'n25');
+    assert.equal(bundle.pastBucket.recentUnlockedScenes[0].excerpt, '远程回源取回的正文片段内容足够长用于校验。');
+    assert.ok(bundle.meta.fallbacksUsed.includes('no_tone_tags'));
+    assert.ok(bundle.meta.fallbacksUsed.includes('no_graph_cooccur'));
+    assert.ok(bundle.meta.fallbacksUsed.includes('no_canon_profile'));
+    assert.ok(bundle.meta.fallbacksUsed.includes('remote_scene_fallback'));
+});
+
+test('sampleWindow (sandbox): 冻结 baselineOrder 不锁未来剧情，但仍读取图谱与人物', async () => {
+    const host = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            capabilities: { supportsCorpusMeta: true, supportsLoreWindow: true },
+            getBindingState: () => ({ activeCorpusId: 'sb', localMode: true, effectiveMaxOrder: 50 }),
+            getCorpusMeta: async () => ({
+                ok: true,
+                corpusName: '沙盒书库',
+                aliases: [{ name: '陆川', aliases: ['阿川'] }],
+                glossary: [{ term: '档案馆', desc: '旧城机构' }],
+                graphData: [{ s: '陆川', r: '搭档', o: '周宁', w: 0.8 }],
+            }),
+            executeBookTool: async (tool, args) => {
+                if (tool === 'lore_get_overview') {
+                    return {
+                        ok: true,
+                        unlockedArcs: [{ arc_id: 'a5', order: 5, title: '早年' }],
+                        upcomingArcs: [{ arc_id: 'a20', order: 20, title: '后续剧本' }],
+                        characters: ['陆川'],
+                    };
+                }
+                if (tool === 'lore_get_arc_scenes') return { ok: true, scenes: [{ node_id: 's5', order: 5, title: '旧日', characters: ['陆川'] }] };
+                if (tool === 'lore_get_character') return { ok: true, name: args.name, canonProfiles: [{ body: '性情沉稳' }], unlockedAppearances: [], futureAppearances: [{ node_id: 's20', order: 20, title: '未来' }] };
+                return { ok: true, hits: [] };
+            },
+        },
+    };
+    const bundle = await sampleWindow({
+        host,
+        state: { lorecodexSubMode: 'sandbox', lorecodexBaselineOrder: 5, lorecodexState: { corpusId: 'sb', canonCursorOrder: 5 } },
+        recentContext: { scene: { characters: ['陆川'] } },
+    });
+    assert.equal(bundle.corpus.cursorOrder, 5);
+    assert.equal(bundle.corpus.baselineOrder, 5);
+    assert.equal(bundle.futureBucket.onionLockMode, 'off');
+    assert.equal(bundle.futureBucket.lookaheadAnchors.length, 0);
+    assert.equal(bundle.futureBucket.upcomingScenes.length, 0);
+    assert.equal(bundle.futureBucket.futureAppearances.length, 0);
+    assert.equal(bundle.futureBucket.futureInvariants.length, 0);
+    assert.equal(bundle.castAndWorldBucket.characterPairs[0].source, 'graph');
+    assert.equal(bundle.castAndWorldBucket.glossary.length, 1);
+});
+
+test('dedupeCrossSource: 归一化 >=24 字去重并保留元数据', () => {
+    const dupText = '这是一段长度超过二十四个字符且已经在酒馆主提示词中出现过的原作设定正文内容。';
+    const shortText = '短文本不去重。';
+    const bundle = {
+        pastBucket: {
+            recentUnlockedScenes: [{ nodeId: 's1', title: '场景一', excerpt: '这是一段长度超过二十四个字符且已\n经在酒馆主提示词中出现过的原作设定正文内容。' }],
+            worldLoreHits: [{ nodeId: 'l1', title: '短词条', excerpt: shortText }],
+        },
+        futureBucket: {
+            upcomingScenes: [{ nodeId: 'f1', title: '未来', directorBrief: dupText }],
+        },
+        castAndWorldBucket: {
+            characters: [{ name: '陆川', summaryBody: dupText }],
+        },
+        meta: { dedupedChars: 0 },
+    };
+    dedupeCrossSource(bundle, `前置内容 ${dupText} 后置内容`);
+    assert.equal(bundle.pastBucket.recentUnlockedScenes[0].excerpt, '');
+    assert.equal(bundle.pastBucket.recentUnlockedScenes[0].dedupedFromPreview, true);
+    assert.equal(bundle.pastBucket.recentUnlockedScenes[0].title, '场景一');
+    assert.equal(bundle.pastBucket.worldLoreHits[0].excerpt, shortText);
+    assert.equal(bundle.futureBucket.upcomingScenes[0].directorBrief, '');
+    assert.equal(bundle.castAndWorldBucket.characters[0].summaryBody, '');
+    assert.ok(bundle.meta.dedupedChars >= 72);
+});
+
+test('askLibrarianGuarded: 楼层冷却、取消保护、不调 prepareOraclePlanning 且剥离 XML', async () => {
+    let oracleCalled = false;
+    let askCount = 0;
+    const host = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            executeBookTool: async () => ({}),
+            getBindingState: () => ({ activeCorpusId: 'bookA' }),
+            prepareOraclePlanning: () => { oracleCalled = true; },
+            askLibrarian: async () => {
+                askCount++;
+                return { ok: true, text: '核对结果<lorecodex_oracle_orchestration>HIDE</lorecodex_oracle_orchestration>' };
+            },
+        },
+    };
+    const state = { lorecodexSubMode: 'semi', lorecodexState: { corpusId: 'bookA', canonCursorOrder: 5, lastLibrarianFloor: 10, lastLibrarianCursor: 5 } };
+    const ctx = { chat: new Array(11) }; // gap 1 < 3
+
+    const cooled = await askLibrarianGuarded({ host, ctx, state, queries: ['铜印'] });
+    assert.equal(cooled.skipped, true);
+    assert.equal(cooled.reason, 'cooldown');
+    assert.equal(askCount, 0);
+
+    // manual bypasses cooldown
+    const manual = await askLibrarianGuarded({ host, ctx, state, queries: ['铜印'], purpose: 'manual' });
+    assert.equal(manual.ok, true);
+    assert.equal(manual.result.text, '核对结果');
+    assert.equal(oracleCalled, false);
+    assert.equal(askCount, 1);
+
+    // aborted signal short-circuits
+    const ac = new AbortController();
+    ac.abort();
+    const ab = await askLibrarianGuarded({ host, ctx, state, queries: ['铜印'], purpose: 'manual', signal: ac.signal });
+    assert.equal(ab.skipped, true);
+    assert.equal(ab.reason, 'aborted');
+    assert.equal(askCount, 1);
+});
+
+test('calibrateScale: 春物微日常 vs 斗破高燃 实测断言与 pace 偏置', () => {
+    const spCanon = calibrateScale(SPRING_STYLE, 'canon', 'interlude', 'balanced');
+    const spSemi = calibrateScale(SPRING_STYLE, 'semi', 'interlude', 'relaxed');
+    const spBrisk = calibrateScale(SPRING_STYLE, 'semi', 'interlude', 'brisk');
+
+    assert.equal(spCanon.intensity, 0.05);
+    assert.equal(spCanon.isMicro, true);
+    assert.ok(spCanon.ratios.major <= 0.16);
+    assert.equal(spCanon.crisisChance, 3);
+    assert.equal(spSemi.crisisChance, 6);
+    assert.ok(spCanon.crisisChance <= 15);
+    assert.ok(spCanon.crisisScaleNote.includes('微日常/潜台词'));
+    assert.equal(spCanon.suggestedWritingStyle, 'novel');
+    assert.equal(spCanon.targetGapTurns, 8);
+    assert.equal(spSemi.targetGapTurns, 9); // base 7 + relaxed 2
+    assert.equal(spBrisk.targetGapTurns, 5); // base 7 - brisk 2
+
+    const dpInter = calibrateScale(BATTLE_STYLE, 'semi', 'interlude', 'brisk');
+    const dpWinCanon = calibrateScale(BATTLE_STYLE, 'canon', 'canon_window', 'balanced');
+    const dpWinSemi = calibrateScale(BATTLE_STYLE, 'semi', 'canon_window', 'balanced');
+    const dpWinSand = calibrateScale(BATTLE_STYLE, 'sandbox', 'canon_window', 'balanced');
+
+    assert.equal(dpInter.intensity, 0.94);
+    assert.equal(dpInter.isMicro, false);
+    assert.equal(dpInter.ratios.major, 0.33);
+    assert.equal(dpInter.suggestedWritingStyle, 'web');
+    assert.ok(dpInter.targetGapTurns >= 2);
+    assert.equal(dpWinCanon.crisisChance, 27);
+    assert.equal(dpWinSemi.crisisChance, 53);
+    assert.equal(dpWinSand.crisisChance, 67);
+});
+
+test('detectNarrativePhase: 小写枚举、余波防抖冷却、沙盒与进行中状态', () => {
+    const sb = detectNarrativePhase({ subMode: 'sandbox', anchorA: { order: 1 }, anchorB: { order: 2 }, interludeTurns: 10 });
+    assert.equal(sb.phase, 'interlude');
+    assert.equal(sb.label, '卷间休整');
+
+    const cooldown = detectNarrativePhase({ subMode: 'canon', cursor: 10, anchorA: { order: 10 }, anchorB: { id: 2, order: 11 }, interludeTurns: 1, readiness: 0.9 });
+    assert.equal(cooldown.phase, 'interlude');
+    assert.equal(cooldown.subTag, 'aftermath');
+    assert.equal(cooldown.reason, 'post_a_cooldown');
+
+    const approaching = detectNarrativePhase({ subMode: 'semi', cursor: 12, anchorA: { order: 12 }, anchorB: { id: 15, order: 15 }, interludeTurns: 3, targetGapTurns: 5, readiness: 0.42 });
+    assert.equal(approaching.phase, 'approaching');
+    assert.equal(approaching.label, '山雨欲来');
+
+    const windowOpen = detectNarrativePhase({
+        subMode: 'canon', cursor: 12, anchorA: { order: 12 }, anchorB: { id: 15, order: 15 },
+        interludeTurns: 3, readiness: 0.8, unlockCache: { allowedIds: [15] },
+    });
+    assert.equal(windowOpen.phase, 'canon_window');
+    assert.equal(windowOpen.label, '原典窗口');
+
+    const active = detectNarrativePhase({ subMode: 'semi', activeEpisode: { event: { nodeId: 15 } } });
+    assert.equal(active.activeKind, 'canon');
+    assert.equal(active.locked, true);
+});
+
+test('assignSlotMotifs & validateLoreCodexEvent & LORECODEX_INSPIRATION_PROFILES', () => {
+    // 4-arg and 5-arg signatures
+    const m4 = assignSlotMotifs(5, 'semi', 'interlude', () => 0.1);
+    assert.equal(m4.length, 5);
+    assert.equal(new Set(m4.map(x => x.code)).size, 5);
+
+    const mSand = assignSlotMotifs(6, 'sandbox', 'interlude', 'free_gap', () => 0.4);
+    assert.ok(mSand.every(m => m.code !== 'M2'));
+
+    // Validation rules
+    assert.equal(validateLoreCodexEvent({ nodeId: 10 }, { subMode: 'sandbox', allowedNodeIds: [10] }), null);
+    assert.equal(validateLoreCodexEvent({ nodeId: 99 }, { subMode: 'canon', allowedNodeIds: [10] }), null);
+    assert.equal(validateLoreCodexEvent({ nodeId: 0, danger: true }, { subMode: 'semi', crisisRuleResult: { eligible: false, canon: false } }), null);
+
+    const okCanonDanger = validateLoreCodexEvent(
+        { nodeId: 10, danger: true, canonDanger: true, severity: 'ordinary' },
+        { subMode: 'canon', allowedNodeIds: new Set([10]), crisisRuleResult: { eligible: false, canon: true } },
+    );
+    assert.equal(okCanonDanger.severity, 'major');
+    assert.equal(okCanonDanger.weight, 20);
+    assert.equal(okCanonDanger.canonDanger, true);
+
+    const okNode = validateLoreCodexEvent(
+        { nodeId: 10, severity: 'ordinary' },
+        { subMode: 'canon', allowedNodeIds: new Set([10]), scaleWeights: { canonNode: 18 } },
+    );
+    assert.equal(okNode.weight, 18);
+
+    // Flat ctxPack shape (used by lorecodex-mode.js) + single-crisis / allowCrises guards
+    assert.equal(validateLoreCodexEvent({ nodeId: 0, danger: true }, { subMode: 'semi', eligible: true, hasDanger: true }), null);
+    assert.equal(validateLoreCodexEvent({ nodeId: 0, danger: true }, { subMode: 'semi', eligible: true, allowCrises: false }), null);
+    const flatDanger = validateLoreCodexEvent({ nodeId: 0, danger: true, severity: 'ordinary' }, { subMode: 'semi', eligible: true, hasDanger: false });
+    assert.equal(flatDanger.severity, 'major');
+    assert.equal(flatDanger.weight, 20);
+
+    // 7 inspiration profiles + micro overlay
+    assert.equal(Object.keys(LORECODEX_INSPIRATION_PROFILES).length, 7);
+    const micro = lorecodexInspirationProfile({ lorecodexSubMode: 'semi', lorecodexState: { phase: 'approaching' } }, true);
+    assert.ok(!micro.places.includes('世界运转'));
+    assert.ok(!micro.risks.includes('迫近'));
+    assert.ok(micro.risks.includes('关系'));
+});
+
+test('buildPoolMessages: 严格 9 层防近因劫持顺序 + futureBucket 传入 + 零 XML 污染', () => {
+    const bundle = {
+        corpus: { name: '北城志', orderLabel: '章节进度', worldPremise: '蒸汽港城', cursorOrder: 12 },
+        subMode: 'semi',
+        authorStyle: SPRING_STYLE,
+        pastBucket: { lastCompletedArc: { arcId: 'a12', order: 12, title: '雨夜库房', summary: '追回半枚铜印' }, recentUnlockedScenes: [] },
+        futureBucket: {
+            onionLockMode: 'half',
+            lookaheadAnchors: [{ arcId: 'a15', order: 15, title: '北城拍卖会', summary: '假账本风波', keyItems: ['暗红封蜡'] }],
+            upcomingScenes: [{ nodeId: 's15', arcId: 'a15', arcTitle: '北城拍卖会', order: 15, title: '红蜡封函', summary: '调换名录', directorBrief: '筹备阶段<lorecodex_oracle_orchestration>BAD</lorecodex_oracle_orchestration>' }],
+            futureAppearances: [{ name: '陆川', order: 15, title: '红蜡封函' }],
+            futureInvariants: ['陆川存活保护'],
+            upcomingArcGapHint: { fromOrder: 12, toOrder: 15, orderDistance: 3 },
+        },
+        castAndWorldBucket: {
+            characters: [{ name: '陆川', aliases: ['陆川'], profileSource: 'canon_profile', summaryBody: '沉稳', hasFutureArcs: true }],
+            characterPairs: [{ a: '陆川', b: '周宁', weight: 0.8, relation: '亦敌亦友', source: 'graph' }],
+            glossary: [],
+        },
+    };
+    const msgs = buildPoolMessages(
+        bundle,
+        { lorecodexSubMode: 'semi', targetCount: 6, writingStyle: 'novel', lorecodexState: { phase: 'approaching', interludeTurns: 3, canonCursorOrder: 12 } },
+        'SCENE_MARKER',
+        'HISTORY_MARKER',
+        'BRIEF_MARKER',
+        'RULES_MARKER',
+    );
+    assert.equal(msgs.length, 9);
+    assert.equal(msgs[2].role, 'user');
+    assert.ok(msgs[2].content.startsWith('{"source_rule":'));
+    const parsedMat = JSON.parse(msgs[2].content);
+    assert.equal(parsedMat.source_rule, LORECODEX_SOURCE_RULE);
+    assert.ok(parsedMat.futureBucket.upcomingScenes.length === 1);
+    assert.ok(parsedMat.characterCards[0].knowledgeBoundary.includes('不知道 futureBucket'));
+    assert.equal(msgs[3].content, 'HISTORY_MARKER');
+    assert.equal(msgs[4].content, 'SCENE_MARKER');
+    assert.equal(msgs[5].content, 'BRIEF_MARKER');
+    assert.equal(msgs[6].content, 'RULES_MARKER');
+    assert.ok(msgs[7].content.includes('叙事文风'));
+    assert.ok(msgs[8].content.includes(lorecodexDirectorReminder()));
+
+    const allText = msgs.map(m => m.content).join('\n');
+    assert.ok(!allText.includes('lorecodex_oracle_orchestration'));
+    assert.ok(lorecodexPrompt({ lorecodexSubMode: 'canon', lorecodexState: { phase: 'interlude' } }, 6).includes('执卷织隙者'));
+});
+
+test('buildUnlockMessages & verifyUnlockQuotes: 严防幻觉/改写/短引用', () => {
+    const msgs = buildUnlockMessages({ candidates: [{ id: 15 }], recentNarrative: '陆川把半枚铜印放在桌上。' });
+    assert.equal(msgs.length, 2);
+    const verified = verifyUnlockQuotes({
+        allowed: [
+            { id: 15, quotes: ['半枚铜印放在桌上'] },
+            { id: 16, quotes: ['陆川'] }, // too short (<4)
+            { id: 17, quotes: ['陆川把整枚铜印收进怀里'] }, // hallucinated/paraphrased
+        ],
+        blocked: [{ id: 18, reason: 'already_done', quotes: [] }],
+    }, '陆川把半枚铜印放在桌上。');
+
+    assert.deepEqual(verified.allowed.map(x => x.id), [15]);
+    assert.deepEqual(verified.rejected.map(x => x.id), [16, 17]);
+    assert.deepEqual(verified.blocked.map(x => x.id), [18, 16, 17]);
+});
+
+test('buildEpisodeInjection: 区分开幕与持续回合、子模式提示与收尾提示', () => {
+    const open = buildEpisodeInjection({
+        episode: { event: { content: '油纸袋被放在桌上。', core: '引出红蜡线索', nodeId: 0 } },
+        subMode: 'canon',
+        turns: 0,
+    });
+    assert.ok(open.includes('[LoreCodex Event — private scene direction]'));
+    assert.ok(open.includes('【还原守护】'));
+    assert.ok(open.includes('事件间隙原创'));
+
+    const ongoing = buildEpisodeInjection({
+        episode: { event: { title: '页背暗针', core: '辨认封蜡', development: '追踪寄件人', closing: '暂存档案库', nodeId: 0 } },
+        subMode: 'semi',
+        turns: 3,
+        due: true,
+        endingHint: '请自然收尾 ※CY12345※',
+    });
+    assert.ok(ongoing.includes('[LoreCodex Event — ongoing]'));
+    assert.ok(!ongoing.includes('可选发展'));
+    assert.ok(ongoing.includes('可选收束：暂存档案库'));
+    assert.ok(ongoing.includes('※CY12345※'));
+});
+
+// ============================================================
+// End-to-End & Cross-Repo Integration Tests (Phase 4)
+// ============================================================
+import { existsSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { Director, KEY, DEFAULT_SETTINGS_KEY } from '../engine.js';
+import { nativeHeaderReference } from '../headers.js';
+import { mountLorecodexUI } from '../lorecodex-ui.js';
+
+test('跨仓契约验证: lorecodex-bridge 直连真实 oracle_bridge.js (lore_get_window + strictSpoilerGate + directorBrief 对象)', async t => {
+    const bridgePath = '/home/antigravity/work/lorecodex/extension/st-tree-lore/oracle_bridge.js';
+    if (!existsSync(bridgePath)) {
+        t.skip('未检测到同级 lorecodex 仓库');
+        return;
+    }
+    const { executeLocalBookTool } = await import(pathToFileURL(bridgePath).href);
+
+    const realPack = {
+        id: 'real-chronicle',
+        config: {
+            name: '北城档案',
+            world_premise: '蒸汽港口与古纸档案并存的世界。',
+            aliases: [{ name: '陆川', aliases: ['小陆'] }],
+            glossary: [{ term: '北城商会', desc: '掌控拍卖与航运' }],
+            tone_routing_hints: '重证据 chain 与克制人物戏。',
+            spoiler_gate: { order_label: '章节进度', default_max_order: 10 },
+        },
+        graphData: [{ s: '陆川', r: '暗查', o: '秦婆', w: 0.9 }],
+        indexData: {
+            arcs: [
+                {
+                    arc_id: 'arc_10',
+                    arc_key: 'ch_10',
+                    order: 10,
+                    series: '第一卷',
+                    title: '雨夜库房',
+                    description: '铜印失窃案落幕',
+                    characters: ['陆川', '周宁'],
+                    tone_tags: ['权谋/悬疑'],
+                    key_items: ['半枚铜印'],
+                    scenes: [
+                        { node_id: 'sc_10_1', order: 10, title: '台阶拾表', summary: '雨后善后', characters: ['陆川', '周宁'] },
+                    ],
+                },
+                {
+                    arc_id: 'arc_13',
+                    arc_key: 'ch_13',
+                    order: 13,
+                    series: '第一卷',
+                    title: '北城拍卖会',
+                    description: '伪造名录与旧账风波即将揭幕',
+                    characters: ['陆川', '秦婆', '苏晏'],
+                    tone_tags: ['权谋/悬疑'],
+                    key_items: ['暗红封蜡', '旧账本'],
+                    scenes: [
+                        { node_id: 'sc_13_1', order: 13, title: '红蜡封函', summary: '秦婆提前调换拍卖名录', characters: ['秦婆', '苏晏'] },
+                    ],
+                },
+            ],
+        },
+        textsData: {
+            sc_10_1: '雨停之后，陆川在库房石阶下拾起半枚铜印，与周宁沉默对望。',
+            sc_13_1: '北城拍卖会前夜，秦婆取出暗红封蜡密函，悄悄调换了三页旧账本名录，苏晏尚未察觉其中陷阱。',
+        },
+    };
+    const realWiki = {
+        canon: [
+            {
+                name: '陆川',
+                facts: [
+                    { order: 10, section: '原初记忆', node_id: 'sc_10_1', quote: '拾起半枚铜印', text: '在雨夜库房追回半枚铜印，性格沉稳。' },
+                    { order: 13, section: '原初记忆', node_id: 'sc_13_1', quote: '揭穿调包计谋', text: '剧透秘闻：在北城拍卖会上当场揭穿秦婆调包计谋。' },
+                ],
+            },
+        ],
+        pages: [
+            { title: '陆川', order: 13, body: '未来档案：北城拍卖会终盘翻案。' },
+        ],
+    };
+
+    const host = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            capabilities: {
+                supportsStructuredTimeline: true,
+                supportsCorpusMeta: true,
+                supportsLoreWindow: true,
+                supportsStrictSpoilerGate: true,
+            },
+            getBindingState: () => ({
+                enabled: true,
+                localMode: true,
+                activeCorpusId: 'real-chronicle',
+                activeCorpusName: '北城档案',
+                effectiveMaxOrder: 10,
+                lookaheadSteps: 4,
+            }),
+            getPlanningMetadata: async () => ({
+                corpusName: '北城档案',
+                authorStyle: BATTLE_STYLE,
+                temporalGate: { orderLabel: '章节进度', lookaheadAnchors: [{ arcId: 'arc_13', order: 13, title: '北城拍卖会', preconditionHint: '需先查明封蜡来源' }] },
+            }),
+            getCorpusMeta: () => ({
+                ok: true,
+                corpusId: 'real-chronicle',
+                corpusName: '北城档案',
+                worldPremise: realPack.config.world_premise,
+                aliases: realPack.config.aliases,
+                glossary: realPack.config.glossary,
+                toneRoutingHints: realPack.config.tone_routing_hints,
+                spoilerGate: realPack.config.spoiler_gate,
+                graphData: realPack.graphData,
+            }),
+            executeBookTool: async (toolName, args, opts) => executeLocalBookTool(toolName, args, {
+                pack: realPack,
+                wiki: realWiki,
+                maxOrder: opts?.maxOrder ?? 10,
+                lookaheadSteps: opts?.lookaheadSteps ?? 4,
+                strictSpoilerGate: opts?.strictSpoilerGate,
+            }),
+        },
+    };
+
+    const bundle = await sampleWindow({
+        host,
+        state: { lorecodexSubMode: 'canon', lorecodexState: { corpusId: 'real-chronicle', canonCursorOrder: 10, lookaheadSteps: 4 } },
+        recentContext: { scene: { characters: ['陆川'], location: '档案室' }, recentText: '陆川正在整理雨夜库房后的记录。' },
+    });
+
+    assert.equal(bundle.ok, true);
+    assert.equal(bundle.futureBucket.upcomingScenes.length, 1);
+    // Ensure directorBrief object from real oracle_bridge is unpacked cleanly (never "[object Object]")
+    const brief = bundle.futureBucket.upcomingScenes[0].directorBrief;
+    assert.equal(typeof brief, 'string');
+    assert.ok(!brief.includes('[object Object]'));
+    assert.ok(brief.includes('暗红封蜡') && brief.includes('调换'));
+
+    // Ensure strictSpoilerGate separated past profile vs future appearances/wiki
+    const lu = bundle.castAndWorldBucket.characters.find(c => c.name === '陆川');
+    assert.ok(lu);
+    assert.ok(lu.summaryBody.includes('雨夜库房追回半枚铜印'));
+    assert.ok(!lu.summaryBody.includes('剧透秘闻'));
+    assert.ok(!lu.summaryBody.includes('未来档案'));
+    assert.ok(lu.futureAppearances.some(f => f.order === 13 && f.arcId === 'arc_13'));
+    assert.ok(bundle.futureBucket.futureAppearances.some(f => f.order === 13));
+
+    // Verify 9-layer pool message stack carries real future horizon without XML leaks
+    const msgs = buildPoolMessages(
+        bundle,
+        { lorecodexSubMode: 'canon', targetCount: 6, lorecodexState: { phase: 'approaching', interludeTurns: 3, canonCursorOrder: 10 } },
+        'SCENE_NOW', 'HISTORY_NOW', '', 'RULES_NOW',
+    );
+    assert.equal(msgs.length, 9);
+    const mat = JSON.parse(msgs[2].content);
+    assert.ok(mat.futureBucket.upcomingScenes[0].directorBrief.includes('调换'));
+    assert.ok(!msgs.map(m => m.content).join('\n').includes('lorecodex_oracle_orchestration'));
+});
+
+test('Director 端到端: canon/semi/sandbox 生成、lorecodexUnlock 逐字拦截、Swipe 反转回滚与连删 3 层 checkpoint 回滚', async () => {
+    const prevLC = globalThis.LoreCodexAPI;
+    const unlockCalls = [];
+    const mockHostLC = {
+        apiVersion: 2,
+        capabilities: { supportsStructuredTimeline: true, supportsCorpusMeta: true, supportsLoreWindow: true, supportsStrictSpoilerGate: true },
+        getBindingState: () => ({ enabled: true, localMode: true, activeCorpusId: 'e2e-book', activeCorpusName: '北城志', effectiveMaxOrder: 10, lookaheadSteps: 4 }),
+        listCorpora: async () => [{ id: 'e2e-book', name: '北城志', maxOrderAvailable: 20, defaultMaxOrder: 10, orderLabel: '章节进度' }],
+        getPlanningMetadata: async () => ({
+            corpusName: '北城志',
+            authorStyle: BATTLE_STYLE,
+            temporalGate: { orderLabel: '章节进度', lookaheadAnchors: [{ arcId: 'arc_12', order: 12, title: '北城拍卖会', preconditionHint: '需先见到红蜡信封' }] },
+        }),
+        getCorpusMeta: () => ({
+            ok: true, corpusId: 'e2e-book', corpusName: '北城志', worldPremise: '蒸汽港城',
+            aliases: [], glossary: [], toneRoutingHints: '', spoilerGate: { order_label: '章节进度' },
+            graphData: [{ s: '陆川', r: '搭档', o: '周宁', w: 0.8 }],
+        }),
+        executeBookTool: async (tool, args) => {
+            if (tool === 'lore_get_overview') {
+                return {
+                    ok: true,
+                    unlockedArcs: [{ arc_id: 'arc_10', order: 10, title: '雨夜库房', characters: ['陆川'], tone_tags: ['权谋/悬疑'] }],
+                    upcomingArcs: [{ arc_id: 'arc_12', order: 12, title: '北城拍卖会', characters: ['陆川', '秦婆'], key_items: ['红蜡信封'], tone_tags: ['权谋/悬疑'] }],
+                    characters: ['陆川', '周宁', '秦婆'],
+                };
+            }
+            if (tool === 'lore_get_window') {
+                return {
+                    ok: true,
+                    scenes: [
+                        { node_id: 's10', arc_id: 'arc_10', arc_title: '雨夜库房', order: 10, title: '善后', summary: '收拾台阶', characters: ['陆川'], isFuture: false },
+                        { node_id: 's12', arc_id: 'arc_12', arc_title: '北城拍卖会', order: 12, title: '拍卖序幕', summary: '秦婆发出红蜡信封', characters: ['陆川', '秦婆'], directorBrief: { excerpt: '秦婆准备在拍卖会上亮出伪造名录。', forDirectorOnly: true }, isFuture: true },
+                    ],
+                };
+            }
+            if (tool === 'lore_get_character') {
+                return { ok: true, name: args.name, canonProfiles: [{ body: '沉稳敏锐' }], unlockedAppearances: [], futureAppearances: [] };
+            }
+            return { ok: true, hits: [] };
+        },
+    };
+    globalThis.LoreCodexAPI = mockHostLC;
+
+    try {
+        const longText = (prefix) => prefix + '。'.repeat(2) + '夜色笼罩着旧城的青石街道，远处的钟楼敲响了十一下，档案室里的灯火映着窗玻璃上细密的雨痕，桌上的旧卷宗被风吹动了一页，两人静静整理着案后的物证与记录，彼此交换了一个克制而默契的眼神，决定先把眼前最关键的线索妥善收进铁匣子里等待天明。'.repeat(3);
+        const ctx = {
+            characterId: 0,
+            characters: [{ avatar: 'a.png', description: '蒸汽港城', personality: '沉稳' }],
+            chatId: 'E2E-LC',
+            chatMetadata: {},
+            extensionSettings: {
+                [DEFAULT_SETTINGS_KEY]: {
+                    setupVersion: 1,
+                    headerPreset: nativeHeaderReference('典籍测试预设'),
+                    injectionMode: 'system',
+                    targetCount: 6,
+                    triggerProbability: 100,
+                },
+            },
+            getPresetManager: () => ({
+                getCompletionPresetByName: () => ({
+                    prompts: [{ identifier: 'style', role: 'system', content: '克制叙事' }],
+                }),
+            }),
+            chat: [
+                { is_user: false, mes: '开场白。', gen_finished: 'done' },
+                { is_user: true, name: '玩家', mes: '我在档案室翻看旧卷宗。' },
+                { is_user: false, mes: longText('桌角确实摆着一封暗红蜡封的旧信封，陆川神色一凛'), gen_finished: 'done' },
+            ],
+        };
+
+        let requestHandler = async (_ctx, _msgs, _state, _sig, _onProg, kind) => {
+            if (kind === 'lorecodexUnlock') {
+                unlockCalls.push(kind);
+                // Return node 1 with valid verbatim quote, node 2 with hallucinated quote
+                return JSON.stringify({
+                    allowed: [
+                        { id: 1, quotes: ['暗红蜡封的旧信封'] },
+                        { id: 2, quotes: ['根本不存在的幻觉引文'] },
+                    ],
+                    blocked: [],
+                });
+            }
+            // Pool generation: 1 whitelisted canon node + 5 interlude events
+            return JSON.stringify({
+                events: [
+                    { id: 'c1', title: '拍卖序幕', summary: '北城开拍', content: '信使送到请柬。', core: '进入拍卖会', development: '辨认名录', closing: '暂告段落', type: 'canon', severity: 'major', weight: 18, duration: 2, danger: false, nodeId: 1, arcId: 'arc_12', motif: 'M2' },
+                    ...Array.from({ length: 5 }, (_, i) => ({
+                        id: `i${i}`, title: `空档${i}`, summary: `日常${i}`, content: `案后闲聊${i}`, core: `核心${i}`, development: '展开', closing: '收尾', type: 'daily', severity: 'ordinary', weight: 10, duration: 2, danger: false, nodeId: 0, arcId: '', motif: 'M3',
+                    })),
+                ],
+                scene: { time: '夜', location: '档案室', characters: ['陆川'], stage: '第一卷' },
+            });
+        };
+
+        const d = new Director({
+            context: () => ctx,
+            request: async (...args) => requestHandler(...args),
+            inject: () => {},
+            persist: () => {},
+            log: () => {},
+            rng: () => 0,
+            makeId: (() => { let i = 0; return () => `id_${++i}`; })(),
+            now: () => 100000,
+            defer: () => {},
+        });
+
+        const s = d.state();
+        s.enabled = true;
+        s.lorecodexMode = true;
+        s.lorecodexSubMode = 'canon';
+        s.lorecodexAutoCursor = true;
+        d.lorecodex.ensureState(ctx, s);
+        s.lorecodexState.corpusId = 'e2e-book';
+        s.lorecodexState.canonCursorOrder = 10;
+        s.lorecodexState.phase = 'approaching';
+        s.lorecodexState.interludeTurns = 6;
+
+        // 1. Canon prepare -> runs lorecodexUnlock, allows verbatim node 1, rejects hallucinated node 2
+        const okCanon = await d.lorecodex.prepare({ manual: true, draw: false });
+        assert.equal(okCanon, true);
+        assert.equal(unlockCalls.length, 1);
+        assert.deepEqual(s.lorecodexState.unlockCache.allowedIds, [1]);
+        assert.ok(s.lorecodexState.unlockCache.blockedIds.some(b => b.id === 2 && b.reason === 'invalid_quote'));
+        assert.ok(s.eventPool.some(e => e.nodeId === 1 && e.canonRef?.arcId === 'arc_12'));
+
+        // 2. Activate canon episode & test Swipe reversal rollback
+        const canonEvt = s.eventPool.find(e => e.nodeId === 1);
+        assert.ok(canonEvt);
+        const ep = {
+            id: 'ep_12',
+            event: { ...canonEvt },
+            subMode: 'canon',
+            phaseAtStart: 'approaching',
+            turns: 0,
+            baseTurns: 0,
+            duration: 2,
+            ending: 'fixed',
+            endToken: '※CYABCDE※',
+            startFloor: ctx.chat.length,
+            nextFloor: ctx.chat.length,
+            floors: [],
+        };
+        s.lorecodexEpisode = ep;
+        s.lorecodexState.nodeStates.arc_12 = { status: 'active', order: 12, arcId: 'arc_12', title: '拍卖序幕', updatedFloor: ctx.chat.length - 1 };
+
+        // Simulate turn finishing with endToken
+        const floorFinish = ctx.chat.length;
+        const msgFinish = {
+            is_user: false,
+            mes: longText('※CYABCDE※拍卖序幕顺利落幕'),
+            gen_finished: new Date().toISOString(),
+            swipe_id: 0,
+            swipes: [longText('※CYABCDE※拍卖序幕顺利落幕'), longText('拍卖序幕还在胶着中，尚未落幕')],
+        };
+        ctx.chat.push(msgFinish);
+        const snapBefore = d.lorecodex.snapshotBeforeTurn(s, floorFinish, 'k_finish');
+        d.lorecodex.onFloorProgress(ctx, s, ep, floorFinish, 'k_finish', msgFinish, true);
+        s.lorecodexEpisode = null;
+
+        assert.equal(s.lorecodexState.canonCursorOrder, 12);
+        assert.equal(s.lorecodexState.nodeStates.arc_12.status, 'done');
+        assert.equal(s.lorecodexState.interludeTurns, 0);
+
+        // Swipe reversal rollback via rollbackTurn restores exact state before endToken!
+        d.lorecodex.rollbackTurn(ctx, s, snapBefore);
+        assert.equal(s.lorecodexState.canonCursorOrder, 10);
+        assert.equal(s.lorecodexState.nodeStates.arc_12.status, 'active');
+        assert.equal(s.lorecodexState.interludeTurns, 6);
+
+        // Re-apply node completion + 2 interlude turns, then delete all 3 floors and verify floorCheckpoints rollback!
+        d.lorecodex.onFloorProgress(ctx, s, ep, floorFinish, 'k_finish', msgFinish, true);
+        s.lorecodexEpisode = null;
+        assert.equal(s.lorecodexState.canonCursorOrder, 12);
+
+        const f2 = ctx.chat.length;
+        ctx.chat.push({ is_user: false, mes: longText('卷间日常第一天'), gen_finished: new Date().toISOString() });
+        d.lorecodex.onFloorProgress(ctx, s, null, f2, 'k_gap1', ctx.chat[f2], false);
+
+        const f3 = ctx.chat.length;
+        ctx.chat.push({ is_user: false, mes: longText('卷间日常第二天'), gen_finished: new Date().toISOString() });
+        d.lorecodex.onFloorProgress(ctx, s, null, f3, 'k_gap2', ctx.chat[f3], false);
+        assert.equal(s.lorecodexState.interludeTurns, 2);
+
+        // Delete last 3 floors (back to floorFinish)
+        ctx.chat.length = floorFinish;
+        d.lorecodex.reconcileAndRollback(ctx, s, 'delete', floorFinish);
+        assert.equal(s.lorecodexState.canonCursorOrder, 10);
+        assert.equal(s.lorecodexState.nodeStates.arc_12.status, 'active');
+        assert.equal(s.lorecodexState.interludeTurns, 6);
+
+        // 3. Sandbox mode skips lorecodexUnlock and enforces all nodeId === 0
+        unlockCalls.length = 0;
+        d.lorecodex.switchSubMode(ctx, s, 'sandbox');
+        const okSand = await d.lorecodex.prepare({ manual: true, draw: false });
+        assert.equal(okSand, true);
+        assert.equal(unlockCalls.length, 0);
+        assert.ok(s.eventPool.every(e => e.nodeId === 0));
+    } finally {
+        if (prevLC === undefined) delete globalThis.LoreCodexAPI;
+        else globalThis.LoreCodexAPI = prevLC;
+    }
+});
+
+test('mountLorecodexUI DOM 契约: 零 data-action、!chat.enabled 下 data-lorecodex-action 可点击、事件刷新与 dispose 解绑', async () => {
+    const listeners = new Map();
+    const makeClassList = () => {
+        const set = new Set();
+        return {
+            add: (...xs) => xs.forEach(x => set.add(x)),
+            remove: (...xs) => xs.forEach(x => set.delete(x)),
+            toggle: (x, force) => {
+                const on = force === undefined ? !set.has(x) : Boolean(force);
+                if (on) set.add(x); else set.delete(x);
+                return on;
+            },
+            contains: x => set.has(x),
+        };
+    };
+    const makeEl = (tag = 'div', attrs = {}) => {
+        const el = {
+            tagName: tag.toUpperCase(),
+            attrs: { ...attrs },
+            dataset: {},
+            children: [],
+            hidden: Object.hasOwn(attrs, 'hidden'),
+            disabled: false,
+            value: attrs.value ?? '',
+            checked: false,
+            textContent: '',
+            innerHTML: '',
+            classList: makeClassList(),
+            style: {},
+            handlers: new Map(),
+            getAttribute(k) { return this.attrs[k] ?? null; },
+            setAttribute(k, v) { this.attrs[k] = String(v); },
+            removeAttribute(k) { delete this.attrs[k]; },
+            hasAttribute(k) { return Object.hasOwn(this.attrs, k); },
+            addEventListener(type, fn) {
+                if (!this.handlers.has(type)) this.handlers.set(type, []);
+                this.handlers.get(type).push(fn);
+            },
+            removeEventListener(type, fn) {
+                const list = this.handlers.get(type) || [];
+                this.handlers.set(type, list.filter(x => x !== fn));
+            },
+            dispatchEvent(ev) {
+                const list = this.handlers.get(ev.type) || [];
+                for (const fn of list) fn.call(this, ev);
+            },
+            replaceChildren(...nodes) { this.children = [...nodes]; },
+            append(...nodes) { this.children.push(...nodes); },
+            querySelector() { return makeEl('div'); },
+            querySelectorAll() { return []; },
+            closest(sel) {
+                const m = sel.match(/^\[([a-zA-Z0-9-]+)(?:="([^"]*)")?\]$/);
+                if (m && Object.hasOwn(this.attrs, m[1]) && (m[2] === undefined || this.attrs[m[1]] === m[2])) return this;
+                return null;
+            },
+        };
+        for (const [k, v] of Object.entries(attrs)) {
+            if (k.startsWith('data-')) {
+                const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                el.dataset[camel] = v;
+            }
+        }
+        return el;
+    };
+
+    const bySelector = new Map();
+    const fakeWin = {
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+        },
+        removeEventListener(type, fn) {
+            listeners.set(type, (listeners.get(type) || []).filter(x => x !== fn));
+        },
+        dispatchEvent(type) {
+            for (const fn of [...(listeners.get(type) || [])]) fn({ type });
+        },
+    };
+    const fakeDoc = {
+        defaultView: fakeWin,
+        createElement: tag => makeEl(tag),
+    };
+    const syncBtn = makeEl('button', { 'data-lorecodex-action': 'sync' });
+    const endBtn = makeEl('button', { 'data-lorecodex-action': 'end' });
+    const resyncBtn = makeEl('button', { 'data-lorecodex-action': 'resync-cursor' });
+    const clearDivBtn = makeEl('button', { 'data-lorecodex-action': 'clear-divergence' });
+    const segments = ['canon', 'semi', 'sandbox'].map(m => makeEl('button', { 'data-lorecodex-submode': m }));
+
+    const getOrCreate = sel => {
+        if (!bySelector.has(sel)) {
+            if (sel === '[data-lorecodex-action="sync"]') bySelector.set(sel, syncBtn);
+            else if (sel === '[data-lorecodex-action="end"]') bySelector.set(sel, endBtn);
+            else if (sel === '[data-lorecodex-action="resync-cursor"]') bySelector.set(sel, resyncBtn);
+            else if (sel === '[data-lorecodex-action="clear-divergence"]') bySelector.set(sel, clearDivBtn);
+            else bySelector.set(sel, makeEl('div'));
+        }
+        return bySelector.get(sel);
+    };
+
+    const host = makeEl('section', { 'data-role': 'lorecodex-settings' });
+    host.ownerDocument = fakeDoc;
+    host.querySelector = sel => getOrCreate(sel);
+    host.querySelectorAll = sel => {
+        if (sel === '[data-lorecodex-submode]') return segments;
+        if (sel === '[data-lorecodex-action]') return [syncBtn, endBtn, resyncBtn, clearDivBtn];
+        if (sel === '[data-action]') return [];
+        return [];
+    };
+
+    let syncCalls = 0;
+    let statusViews = 0;
+    const director = {
+        busy: false,
+        settingsState: () => ({ owner: 'chatA', lorecodexMode: true, lorecodexSubMode: 'semi', lorecodexState: { corpusId: 'bookA', canonCursorOrder: 5, phase: 'interlude', divergenceNotes: [] } }),
+        lorecodex: {
+            getStatusView: () => {
+                statusViews++;
+                return { status: 'ready', tier: 2, bookTitle: '北城志', cursorOrder: 5, phase: 'interlude', chapters: [{ order: 5, title: '初章' }], divergenceCount: 0 };
+            },
+            syncBinding: async () => { syncCalls++; return { ok: true }; },
+        },
+    };
+    const context = () => ({ chatId: 'chatA', chatMetadata: {} });
+    const ui = mountLorecodexUI(host, director, context);
+
+    // 1. Rendered HTML must contain zero data-action= and zero forbidden technical jargon
+    assert.ok(!host.innerHTML.includes('data-action='));
+    assert.ok(host.innerHTML.includes('data-lorecodex-action="sync"'));
+    for (const bad of ['LoreCodexAPI', 'maxOrder', 'nodeId:0', 'phase:interlude']) {
+        assert.ok(!host.innerHTML.includes(bad), `unexpected jargon leaked: ${bad}`);
+    }
+
+    // 2. Even when !chat.enabled, sync button stays clickable and invokes syncBinding
+    ui.refresh({ enabled: false }, director.settingsState());
+    assert.equal(syncBtn.disabled, false);
+    const clickHandlers = host.handlers.get('click') || [];
+    for (const h of clickHandlers) await h({ target: syncBtn, preventDefault() {} });
+    assert.equal(syncCalls, 1);
+
+    // 3. Window event refreshes status view, and dispose() removes listeners
+    const before = statusViews;
+    fakeWin.dispatchEvent('lorecodex:binding-changed');
+    assert.ok(statusViews > before);
+    ui.dispose();
+    const afterDispose = statusViews;
+    fakeWin.dispatchEvent('lorecodex:binding-changed');
+    fakeWin.dispatchEvent('lorecodex:ready');
+    assert.equal(statusViews, afterDispose);
+});
+
+test('qa-verifier 回归: 字符串型 recentContext 提取人物/未来轨迹、跨大章空档放宽 toOrder 与 9 层栈自完备 scene 结构', async () => {
+    const winArgs = [];
+    const charCalls = [];
+    const host = {
+        LoreCodexAPI: {
+            apiVersion: 2,
+            capabilities: { supportsStructuredTimeline: true, supportsLoreWindow: true, supportsStrictSpoilerGate: true },
+            getBindingState: () => ({ activeCorpusId: 'gap-book', localMode: true, effectiveMaxOrder: 10 }),
+            executeBookTool: async (tool, args) => {
+                if (tool === 'lore_get_overview') {
+                    return {
+                        ok: true,
+                        unlockedArcs: [{ arc_id: 'a10', order: 10, title: '前章', characters: ['陆川'] }],
+                        upcomingArcs: [{ arc_id: 'a25', order: 25, title: '远章', description: '风暴远至', characters: ['陆川', '苏晏'] }],
+                        characters: ['陆川', '苏晏'],
+                    };
+                }
+                if (tool === 'lore_get_window') {
+                    winArgs.push(args);
+                    return {
+                        ok: true,
+                        scenes: [{ node_id: 's25', arc_id: 'a25', arc_title: '远章', order: 25, title: '山雨前夜', summary: '伏笔', directorBrief: { excerpt: '苏晏提前抵达北门。', forDirectorOnly: true }, isFuture: true }],
+                    };
+                }
+                if (tool === 'lore_get_character') {
+                    charCalls.push(args.name);
+                    return {
+                        ok: true,
+                        name: args.name,
+                        canonProfiles: [{ body: `${args.name}当前沉稳。` }],
+                        unlockedAppearances: [{ node_id: 's10', order: 10, title: '前章' }],
+                        futureAppearances: [{ node_id: 's25', arc_id: 'a25', arc_title: '远章', order: 25, title: '山雨前夜', summary: '北门重逢' }],
+                    };
+                }
+                return { ok: true, hits: [] };
+            },
+        },
+    };
+
+    const bundle = await sampleWindow({
+        host,
+        state: { lorecodexSubMode: 'canon', lorecodexState: { corpusId: 'gap-book', canonCursorOrder: 10, lookaheadSteps: 4 } },
+        recentContext: '刚才陆川在走廊里低声提起昨夜的雨衣。',
+    });
+
+    assert.ok(charCalls.includes('陆川'));
+    assert.ok(bundle.castAndWorldBucket.characters.some(c => c.name === '陆川' && c.summaryBody.includes('当前沉稳')));
+    assert.ok(bundle.futureBucket.futureAppearances.some(f => f.order === 25 && f.name === '陆川'));
+    assert.equal(winArgs.length, 1);
+    assert.ok(winArgs[0].toOrder >= 25);
+    assert.ok(bundle.futureBucket.upcomingScenes[0].directorBrief.includes('苏晏提前抵达北门'));
+
+    const msgs = buildPoolMessages(
+        bundle,
+        { lorecodexSubMode: 'canon', targetCount: 6, lorecodexState: { phase: 'interlude', canonCursorOrder: 10 } },
+        'S', 'H', 'B', 'R',
+    );
+    assert.ok(msgs[8].content.includes('"scene":{"time":"","location":"","characters":[],"stage":""}'));
+});

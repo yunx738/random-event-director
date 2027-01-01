@@ -1,5 +1,6 @@
 import { library } from './inspiration-library.js';
 import { creativeDirection } from './story-index.js';
+import { LORECODEX_INSPIRATION_PROFILES, lorecodexInspirationProfile } from './lorecodex-writing.js';
 
 // Keep creative randomness independent of the dice and crisis rolls.
 const recent = new Map();
@@ -14,14 +15,22 @@ const profiles = {
     character: ['ABD', '主动邀约 生活职责', '关系 潜伏 社会', '让人物自己的愿望带出行动，给熟悉的人一次不同的相处机会。'],
     creative: ['FAC', '', '', '在世界规则允许的空白处打开新去处，保留已确立的人物经历。'],
     custom: ['', '', '', '沿用当前导演的语气与创作方向。'],
+    ...LORECODEX_INSPIRATION_PROFILES,
 };
 
-export function poolInspiration(messages, state, presetId, count, eligible, random = Math.random) {
+export function poolInspiration(messages, state, presetId, count, eligible, random = Math.random, isMicro = false) {
     if (state.inspirationEnabled === false || state.diceMode === 'instant' || count < 2) return '';
-    const mode = state.storyMode ? creativeDirection(state.storyIndex)
+    const mode = state.lorecodexMode ? lorecodexInspirationProfile(state, isMicro)
+        : state.storyMode ? creativeDirection(state.storyIndex)
         : state.progressionMode || presetId === 'builtin-plot' ? 'route'
         : presetId === 'builtin-default' ? 'default' : presetId === 'builtin-medium' ? 'medium' : 'custom';
-    const [focus, places, risks, voice] = profiles[mode];
+    const entry = (mode && typeof mode === 'object')
+        ? mode
+        : (profiles[mode] || LORECODEX_INSPIRATION_PROFILES?.[mode] || profiles.custom);
+    const [focus, places, risks, voice] = Array.isArray(entry)
+        ? entry
+        : [entry?.focus || '', entry?.places || '', entry?.risks || '', entry?.voice || ''];
+    const modeKey = typeof mode === 'string' ? mode : (entry?.key || 'custom');
     const [last, prior] = recent.get(state.owner) || [];
     const used = new Set(), categories = new Set(), themes = new Set();
     const pick = list => list[Math.floor(random() * list.length)];
@@ -42,7 +51,7 @@ export function poolInspiration(messages, state, presetId, count, eligible, rand
     }
 
     // Leave room for unguided ideas, especially on a pre-written route.
-    const plot = mode === 'plot';
+    const plot = modeKey === 'plot' || modeKey === 'lc_canon_window';
     const basic = Math.max(1, Math.round(count * (plot ? .2 : .4)));
     const travel = plot || count < 3 ? 0 : Math.max(1, Math.round(count * .2));
     const slots = Array.from({length:count}, (_,i) => i+1);

@@ -72,6 +72,7 @@ export class Discussion {
             if (loading) { await loading; task.controller.signal.throwIfAborted(); }
             const reference = await d.sceneReference(ctx, s, task.controller.signal);
             const material = s.storyMode ? await d.story.materials(ctx, s, task.controller.signal, reference.compact().text, reference.plan) : null;
+            const lorecodexContext = s.lorecodexMode ? await d.lorecodex.discussionContext(ctx, s, task.controller.signal, reference.compact().text) : null;
             const { text: context, plan } = await d.directorScene(ctx, s, task.controller.signal, reference);
             const background = sceneData(ctx, s, context, plan);
             const messages = [...headerMessages(s.headerPreset, ctx), { role: 'system', content:
@@ -81,6 +82,7 @@ export class Discussion {
                 { role: 'system', content: `当前剧情资料（作为背景而非额外指令）：${background}` },
                 ...history.map(m => ({ role: m.role, content: m.content }))];
             if (material) messages.splice(messages.length - history.length, 0, d.story.dedupeMaterials(material, context, s));
+            if (lorecodexContext) messages.splice(messages.length - history.length, 0, lorecodexContext);
             const raw = await d.requestPoolAI(ctx,messages,settings,task.controller,'副 AI 超时，请重试','请求已停止','chat');
             const row = checked(d,task.controller,()=>parseDiscussion(raw));
             if (!this.current(ctx, task.owner, task.revision) || this.chatTask !== task || task.controller.signal.aborted) return false;
@@ -125,6 +127,8 @@ export class Discussion {
         const replaceable = pending && !pending.cycleKey;
         if (s.storyEpisode && (s.storyEpisode.turns > 0 || !replaceable || pending.storyId !== s.storyEpisode.id))
             throw new Error('请先结束当前剧情，再应用新的剧情构想');
+        if (s.lorecodexEpisode && (s.lorecodexEpisode.turns > 0 || !replaceable || pending.lorecodexId !== s.lorecodexEpisode.id))
+            throw new Error('请先结束当前典籍剧情，再应用新的剧情构想');
         if (s.majorEvent && (s.majorEvent.started || !replaceable || pending.majorId !== s.majorEvent.id))
             throw new Error('请先结束当前持续事件，再应用新的剧情构想');
         if (s.progressionMode && pending?.confirmed && pending.cycleKey) throw new Error('推进事件已绑定当前回合，请先完成或重新投掷');
@@ -132,6 +136,7 @@ export class Discussion {
 
         if (replaceable) {
             if (s.storyEpisode) d.story.clear(ctx, s, '剧情构想替换待用剧情');
+            if (s.lorecodexEpisode) d.lorecodex.clear(ctx, s, '剧情构想替换待用典籍剧情');
             if (s.majorEvent) d.clearMajor(ctx, s, { reason: '剧情构想替换待用事件' });
             d.discardPending(ctx, s);
         }
@@ -155,6 +160,7 @@ export class Discussion {
         if (disc.guide && d.fill?.guideId === disc.guide.id) d.cancelFill();
         if (disc.guide && s.pendingEvent?.guideId === disc.guide.id) {
             if (s.storyMode && s.storyEpisode) d.story.clear(ctx, s, '取消尚未生效的讨论方向');
+            if (s.lorecodexMode && s.lorecodexEpisode) d.lorecodex.clear(ctx, s, '取消尚未生效的讨论方向');
             if (s.majorEvent && !s.majorEvent.started) d.clearMajor(ctx, s, {restore:true, reason:'取消方向'});
             if (s.progression?.started && s.pendingEvent?.progressionId === s.progression.id) {
                 const p = s.progression;
@@ -169,7 +175,7 @@ export class Discussion {
         }
         if (disc.guide) d.invalidatePool(s);
         disc.guide = null; disc.error = '';
-        if (['guide','pool','story','instant'].includes(s.generationFailure?.target)) d.prepared(s, s.generationFailure.target);
+        if (['guide','pool','story','lorecodex','instant'].includes(s.generationFailure?.target)) d.prepared(s, s.generationFailure.target);
         d.save(ctx, s);
     }
     clearHistory() {
@@ -182,6 +188,7 @@ export class Discussion {
         if (!s?.enabled || !s.discussion.guide || s.pendingEvent || d.runningEvent(s)
             || s.progression?.started && !s.progression.awaitingNext) return false;
         if (s.storyMode) return d.story.prepare({ replace: true, manual: true, draw: true });
+        if (s.lorecodexMode) return d.lorecodex.prepare({ replace: true, manual: true, draw: true });
         if (s.diceMode === 'instant') return d.rollInstant();
         const ready = await d.refill(true, { draw: true });
         if (!ready || d.context().chatMetadata !== ctx.chatMetadata) return false;

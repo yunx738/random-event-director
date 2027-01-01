@@ -10,6 +10,7 @@ const icons={
  pen:'M3 21l4-8L18 2l4 4-11 11-8 4ZM8 12l4 4M13 21h8',stack:'M3 8l9-5 9 5-9 5-9-5ZM3 12l9 5 9-5M3 16l9 5 9-5',panel:'M3 4h18v16H3V4ZM3 9h18M9 9v11',
  export:'M12 16V2m-5 5 5-5 5 5M4 12v8h16v-8',cycle:'M20 8a9 9 0 0 0-16 1M4 4v5h5M4 16a9 9 0 0 0 16-1m0 5v-5h-5',arrows:'M7 20V4L3 8m4-4 4 4M17 4v16l-4-4m4 4 4-4',
  calm:'M3 15q3-2 6 0t6 0t6 0M6 18q3-2 6 0t6 0M8 21h8M15 3A6 6 0 1 0 20 11A6 6 0 0 1 15 3Z',change:'M2 17l5-4 3 2 5-6 7 8M5 20h14M7 3v7m-3-4h6M18 2v4m-2-2h4',plot:'M3 17L7 7l9 5 5-9m-5 9-5 8-8-3M7 4v6m-3-3h6M16 9v6m-3-3h6M3 15v4m-2-2h4M21 1v4m-2-2h4',dusk:'M2 15h20M6 18h12M9 21h6M5 15a7 7 0 1 1 14 0M12 2v3M3 6l2 2m16-2-2 2M2 11h1m18 0h1',
+ lorecodex:'M12 9Q7.5 6.5 3 8.5v9.5q4.5-2 9 .5 4.5-2.5 9-.5V8.5Q16.5 6.5 12 9v9.5M6 12q2-.7 3.5 0M6 15q2-.7 3.5 0M14.5 12q1.5-.7 3.5 0M14.5 15q1.5-.7 3.5 0M7 21h10M12 1.8v4.8m-2.4-2.4h4.8',
 };
 const icon = name => '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' + icons[name] + '"/></svg>';
 
@@ -30,6 +31,9 @@ export function settingsPages(win, root, director) {
     plays.after(menu);
     for (const slot of plays.querySelectorAll('[data-play]')) {
         slot.insertAdjacentHTML('afterbegin', icon(slot.dataset.play));
+        if (slot.dataset.play === 'lorecodex') {
+            slot.insertAdjacentHTML('beforeend', '<span class="red-play-tag" aria-hidden="true">外置书库 · 三态</span>');
+        }
         slot.title = slot.innerText || slot.textContent.trim();
     }
     const display = group('hideDice');
@@ -107,7 +111,7 @@ export function settingsPages(win, root, director) {
     find('[data-role="main-prompt-status"]').closest('section').hidden = true;
     const folders = [
         ['api','AI 与酒馆预设','link',[find('[data-role="connection-host"]'), find('[data-role="header-host"]')]],
-        ['trigger','玩法偏好','clock',[group('progressionMode'), group('endingMode'), find('[data-role="story-settings"]'), generation]],
+        ['trigger','玩法偏好','clock',[group('progressionMode'), group('endingMode'), find('[data-role="story-settings"]'), find('[data-role="lorecodex-settings"]'), generation]],
         ['director','导演预设管理','pen',[find('[data-role="preset-host"]')]],
         ['display','界面偏好','panel',[display, find('.red-persona-settings')]],
         ['advanced','高级设置','tune',[options]],
@@ -154,7 +158,9 @@ export function settingsPages(win, root, director) {
         choice.value = capacityChoice(director.context());
         const info = {
             api: !director.connection?.read()?.model ? '待配置' : s.headerPreset?.nativePresetName ? '已配置' : '请选择预设',
-            trigger: s.storyMode ? (s.storyManual ? '手动投掷' : '自动接续') : s.progressionMode ? '连续推进' :
+            trigger: s.lorecodexMode
+                ? ({ canon: '还原原作', semi: '半还原', sandbox: '沙盒' }[s.lorecodexSubMode] || '半还原') + (s.lorecodexManual ? ' · 手动' : '')
+                : s.storyMode ? (s.storyManual ? '手动投掷' : '自动接续') : s.progressionMode ? '连续推进' :
                 s.fixedRoundEnabled ? '每 ' + s.fixedRoundInterval + ' 回合' : s.triggerProbability + '% 触发',
             director: s.directorPreset?.name?.split(' · ')[0] || '自定义',
             display: win.dataset.appearance === 'simple' ? '舒缓' : '经典',

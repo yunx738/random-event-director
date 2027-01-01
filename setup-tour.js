@@ -99,24 +99,31 @@ export function setupTour(settings, director, context, startButton, navigate) {
         if (key === 'plays') {
             panel.innerHTML = `<p data-tour-current aria-live="polite"></p>
                 <p>${chat ? '点击切换会结束当前事件并清空旧候选。' : '选择将用于新聊天。'}请选择一种玩法。已有玩法可直接保留。</p>
-                <div class="red-tour-choices">${plays.filter(p => p.key !== 'dusk').map(p => `
+                <div class="red-tour-choices">${plays.filter(p => p.key !== 'dusk' && p.key !== 'lorecodex').map(p => `
                     <button type="button" data-choice="${p.key}" aria-pressed="false"><strong>${p.directorPreset.name}</strong>
                     <span>${playAdvice[p.key]}</span><small>${p.hint} · ${p.settings.contextMessages} 层 · ${p.settings.targetCount} 个候选</small></button>`).join('')}</div>
                 <div class="red-tour-dusk"><small>还有另一种玩法…</small><h3>黄昏</h3>
                 <p>${playAdvice.dusk}</p>
                 <details><summary>了解黄昏模式</summary><p>适合带内嵌世界书的角色卡，没有预设剧情也能用。首次需手动建立索引，可能分批调用副 AI，建议使用长上下文模型。世界书越大，时间和费用可能越高。</p>
                 <p>读取 16 层 · 每池 5 个候选 · 剧情自动接续</p><button type="button" data-choice="dusk">选择黄昏</button></details></div>
+                <div class="red-tour-lorecodex"><small>若绑定了外置原作书库…</small><h3>典籍</h3>
+                <p>${playAdvice.lorecodex || '适合绑定了外置原作书库的同人故事。可在还原、半还原与沙盒间切换，让事件之间也有余韵与新意。'}</p>
+                <details><summary>了解典籍模式</summary><p>只读取已绑定的外置原作书库，不会改动书库设置。严守未至章节的秘密，并在事件留白处铺展日常与伏笔。</p>
+                <p>读取 16 层 · 每池 6 个候选 · 还原原作 / 半还原 / 沙盒</p><button type="button" data-choice="lorecodex">选择典籍</button></details></div>
                 <p role="alert"></p>`;
         } else if (key === 'ready') {
             const state = director.settingsState();
-            const manual = state?.storyMode && state.storyManual;
+            const manual = (state?.storyMode && state.storyManual) || (state?.lorecodexMode && state.lorecodexManual);
+            const codexView = state?.lorecodexMode ? director.lorecodex?.getStatusView?.(context(), chat || state) : null;
+            const codexNeedsBind = Boolean(chat?.lorecodexMode && (!codexView || ['missing', 'unbound', 'opted_out'].includes(codexView.status)));
             panel.innerHTML = `<h2>下一幕，交给初月。</h2>
-                <p>${manual ? '你选择了黄昏手动投掷。每段剧情开始后，就可以关掉初月窗口，照常聊天。下一段剧情需要你再点一次骰子。' : '开启随机事件后，就可以关掉初月窗口，照常聊天啦。初月会在后台默默为你安排事件，不用每次手动点骰子哦。'}</p>
+                <p>${manual ? (state?.lorecodexMode ? '你选择了典籍手动投掷。每段故事开始后，就可以关掉初月窗口，照常聊天。下一段需要你再点一次骰子。' : '你选择了黄昏手动投掷。每段剧情开始后，就可以关掉初月窗口，照常聊天。下一段剧情需要你再点一次骰子。') : '开启随机事件后，就可以关掉初月窗口，照常聊天啦。初月会在后台默默为你安排事件，不用每次手动点骰子哦。'}</p>
                 <p>${!chat ? '新聊天的默认设置已保存。打开角色聊天后即可开启随机事件。' : chat.enabled ? '当前聊天已开启随机事件。' : '开启后可能立即调用副 AI 准备事件池，主聊天仍由你发送。'}</p>
-                ${!state?.storyMode && state?.progressionMode ? '<p>命轨需要先投掷并确认起始事件，之后会自动推进。</p>' : ''}
+                ${!state?.storyMode && !state?.lorecodexMode && state?.progressionMode ? '<p>命轨需要先投掷并确认起始事件，之后会自动推进。</p>' : ''}
                 <p>${state?.hideDice ? '你已隐藏骰子，可以在「随机事件」页操作。' : '想查看事件或手动投掷，点一下悬浮骰子就能打开小窗。'}</p>
                 ${chat && !chat.enabled ? '<button type="button" data-tour="enable">开启随机事件并开始体验</button>' : ''}
-                ${chat?.storyMode && !linked(context(), chat) && chat.storyIndex?.version !== 3 ? '<p>黄昏需要先建立世界书索引。</p><button type="button" data-tour="index">读取世界书</button>' : ''}
+                ${chat?.storyMode && !chat?.lorecodexMode && !linked(context(), chat) && chat.storyIndex?.version !== 3 ? '<p>黄昏需要先建立世界书索引。</p><button type="button" data-tour="index">读取世界书</button>' : ''}
+                ${codexNeedsBind ? '<p>典籍需要连接外置原作书库。先在书库插件中选择一本书，再回来投掷即可。</p><button type="button" data-tour="sync-codex">检测书库</button>' : ''}
                 <details><summary>遇到问题？</summary><p>生成失败时，先看诊断日志里的错误和建议。若与记忆插件冲突，可以尝试更换注入方式。</p>
                 <button type="button" data-tour="logs">诊断日志</button> <button type="button" data-tour="injection">查看注入方式</button></details>
                 <p role="alert"></p>`;
@@ -144,6 +151,9 @@ export function setupTour(settings, director, context, startButton, navigate) {
                 context().extensionSettings[playKey] = true; context().saveSettingsDebounced?.();
                 director.changed(); refresh();
                 if (control.dataset.choice === 'dusk' && director.viewState()) director.requestStoryReading?.();
+                else if (control.dataset.choice === 'lorecodex' && director.viewState()) {
+                    void director.lorecodex?.syncBinding?.(context(), director.viewState(), { manual: true });
+                }
             } else if (action === 'prev') show(step - 1);
             else if (action === 'next') {
                 refresh();
@@ -156,8 +166,12 @@ export function setupTour(settings, director, context, startButton, navigate) {
                 director.update({ enabled: true });
                 director.changed();
                 finish('events');
-                if (director.viewState()?.storyMode) director.requestStoryReading?.();
+                if (director.viewState()?.storyMode && !director.viewState()?.lorecodexMode) director.requestStoryReading?.();
             } else if (action === 'index') director.requestStoryReading?.();
+            else if (action === 'sync-codex') {
+                void Promise.resolve(director.lorecodex?.syncBinding?.(context(), director.viewState(), { manual: true }))
+                    .finally(() => { director.changed?.(); if (step >= 0) show(step); });
+            }
             else if (action === 'logs') finish('logs');
             else if (action === 'injection') {
                 finish('settings');

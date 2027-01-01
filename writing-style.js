@@ -29,7 +29,8 @@ export const validStyle = value => typeof value === 'string' && Object.hasOwn(st
 
 export function currentStyle(state) {
     if (validStyle(state?.writingStyle)) return state.writingStyle;
-    const suggested = state?.storyMode && state.storyIndex?.writingStyle;
+    const suggested = state?.lorecodexMode ? state.lorecodexState?.suggestedWritingStyle
+        : state?.storyMode ? state.storyIndex?.writingStyle : null;
     return validStyle(suggested) ? suggested : 'natural';
 }
 

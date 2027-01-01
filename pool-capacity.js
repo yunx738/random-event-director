@@ -152,10 +152,10 @@ export function capacityReport(messages, state, kind, redact) {
     const text = v => typeof v === 'string' ? v : Array.isArray(v)
         ? v.filter(p => p?.type === 'text').map(p => p.text).join('\n') : '';
     const data = scene ? JSON.parse(scene.content) : {};
-    const book = messages.find(m => m.role === 'user' && m.content.startsWith('{"current_story_time":'));
+    const book = messages.find(m => m.role === 'user' && (m.content.startsWith('{"current_story_time":') || m.content.startsWith('{"source_rule":')));
     const history = messages.find(m => m.content.startsWith('【历史事件履历】'));
     const report = {
-        version:CURRENT_VERSION, kind, play:state.storyMode ? 'dusk' : state.visualPlay || state.directorPreset?.name,
+        version:CURRENT_VERSION, kind, play:state.lorecodexMode ? 'lorecodex:' + (state.lorecodexSubMode || 'semi') : state.storyMode ? 'dusk' : state.visualPlay || state.directorPreset?.name,
         finalChars:chars(messages),
         sectionChars:{
             prompt:data.main_ai_input?.length || 0, background:data.background?.length || 0,

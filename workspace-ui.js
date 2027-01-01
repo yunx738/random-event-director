@@ -58,7 +58,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
           <button type="button" class="red-pool-link" data-view="pool">事件池 <span data-window-role="event-count"></span> ›</button>
         </div>
         <article class="red-event-card">
-          <div class="red-lunar" aria-hidden="true"><span>☽ ◗ ● ◖ ☾</span><svg viewBox="0 0 92 45" width="82" height="40" fill="none" stroke="currentColor" stroke-width="1.15"><path d="M2 31H90M19 35H73M29 39H63M40 43H52M29 31a17 17 0 0 1 34 0" /><path d="M67 31L75 31 M66.28444235207044 25.564800052847065L69.18221983093764 24.788342917539502 M64.18653347947321 20.5L66.78460969082653 19 M60.8492424049175 16.150757595082503L66.50609665440987 10.493903345590123 M56.5 12.813466520526788L58 10.215390309173472 M51.43519994715294 10.715557647929565L52.2116570824605 7.81778016906236 M46 10L46 2 M40.56480005284707 10.715557647929565L39.7883429175395 7.81778016906236 M35.50000000000001 12.813466520526788L34.00000000000001 10.215390309173472 M31.150757595082503 16.150757595082503L25.493903345590123 10.49390334559012 M27.813466520526788 20.5L25.215390309173472 19 M25.715557647929568 25.56480005284706L22.817780169062363 24.788342917539495 M25 30.999999999999996L17 30.999999999999996"/><path fill="currentColor" stroke="none" d="M32 30a14 14 0 0 1 28 0Z"/></svg></div>
+          <div class="red-lunar" aria-hidden="true"><span>☽ ◗ ● ◖ ☾</span><svg class="red-lunar-dusk" viewBox="0 0 92 45" width="82" height="40" fill="none" stroke="currentColor" stroke-width="1.15"><path d="M2 31H90M19 35H73M29 39H63M40 43H52M29 31a17 17 0 0 1 34 0" /><path d="M67 31L75 31 M66.28444235207044 25.564800052847065L69.18221983093764 24.788342917539502 M64.18653347947321 20.5L66.78460969082653 19 M60.8492424049175 16.150757595082503L66.50609665440987 10.493903345590123 M56.5 12.813466520526788L58 10.215390309173472 M51.43519994715294 10.715557647929565L52.2116570824605 7.81778016906236 M46 10L46 2 M40.56480005284707 10.715557647929565L39.7883429175395 7.81778016906236 M35.50000000000001 12.813466520526788L34.00000000000001 10.215390309173472 M31.150757595082503 16.150757595082503L25.493903345590123 10.49390334559012 M27.813466520526788 20.5L25.215390309173472 19 M25.715557647929568 25.56480005284706L22.817780169062363 24.788342917539495 M25 30.999999999999996L17 30.999999999999996"/><path fill="currentColor" stroke="none" d="M32 30a14 14 0 0 1 28 0Z"/></svg><svg class="red-lunar-codex" viewBox="0 0 92 45" width="82" height="40" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"><path d="M46 18Q34 11 19 16v19q15-5 27 2 12-7 27-2V16Q58 11 46 18v19"/><path opacity=".65" d="M26 22q6-2 13 0M26 28q6-2 13 0M53 22q7-2 13 0M53 28q7-2 13 0"/><path d="M12 40h68M46 3v8m-4-4h8"/></svg></div>
           <div class="red-event-card-label" data-window-role="event-label"></div>
           <h3 data-window-role="event-title"></h3>
           <p data-window-role="event-hint"></p>
@@ -145,7 +145,12 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     const toggleStory = () => {
         if (director.chatLoading()) return;
         if (linked(context(), director.state())) return;
-        try { director.update({ storyMode: !director.settingsState()?.storyMode }); eventNotice = ''; }
+        try {
+            const current = director.settingsState();
+            if (current?.lorecodexMode) director.update({ lorecodexMode: false });
+            else director.update({ storyMode: !current?.storyMode });
+            eventNotice = '';
+        }
         catch (error) { eventNotice = error.message; }
         refresh();
         if (director.settingsState()?.storyMode) showStoryIntro(); else closeStoryIntro();
@@ -184,9 +189,14 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         <div><button value="keep" autofocus>继续当前事件</button><button value="replace">重新投掷</button></div>
     </form>`;
     const confirmReplacement = (title, applyingBrief) => new Promise(resolve => {
+        const s = director.state();
+        const isCodex = Boolean(s?.lorecodexMode && s?.lorecodexEpisode);
+        const codexIsInterlude = isCodex && !(s.lorecodexEpisode.event?.nodeId > 0);
         replacement.querySelector('p').textContent = applyingBrief
-            ? `「${title}」正在进行。是否结束当前${director.state()?.progression ? '命轨路线' : '事件'}，按本次剧情构想更新事件池并抽取新事件？`
-            : '「' + title + '」正在进行。是否取消当前事件，重新生成事件池并投掷新事件？';
+            ? `「${title}」正在进行。是否结束当前${isCodex ? (codexIsInterlude ? '逸事' : '原典剧情') : s?.progression ? '命轨路线' : '事件'}，按本次剧情构想更新事件池并抽取新事件？`
+            : isCodex
+                ? `「${title}」正在进行。是否结束当前${codexIsInterlude ? '逸事' : '原典剧情'}，重新生成候选并投掷？`
+                : '「' + title + '」正在进行。是否取消当前事件，重新生成事件池并投掷新事件？';
         replacement.querySelector('[value="replace"]').textContent = applyingBrief ? '替换并抽取' : '重新投掷';
         replacement.returnValue = 'keep';
         replacement.addEventListener('close', () => resolve(replacement.returnValue === 'replace'), { once: true });
@@ -195,7 +205,9 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     const surfaces = [window, eventWindow, diceDock, storyCue, tracker, replacement, storyIntro];
     function applyAppearance(state) {
         const appearance = context().extensionSettings?.[appearanceKey] === 'simple' ? 'simple' : 'classic';
-        const theme = state?.storyMode ? 'dusk' : state?.visualPlay || 'calm';
+        const theme = state?.lorecodexMode ? 'lorecodex'
+            : state?.storyMode ? 'dusk'
+            : state?.visualPlay || 'calm';
         for (const surface of surfaces) {
             if (surface.dataset.playTheme !== theme) {
                 if (surface.dataset.playTheme && !surface.hidden && !reducedMotion.matches && appearance === 'classic'
@@ -459,19 +471,46 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     }
     let candidatePage = 0;
     let briefKey, editingBrief = false, expandedBrief = false;
+    const codexSubNames = { canon: '还原原作', semi: '半还原', sandbox: '沙盒' };
+    const codexPhaseNames = { interlude: '卷间休整', approaching: '山雨欲来', canon_window: '原典窗口' };
+    function codexBadgeInfo(event) {
+        if (event?.diverged || event?.motif === 'diverged') return ['diverged', '偏移', '由本局选择衍生的新走向'];
+        if (event?.motif === 'foreshadow') return ['foreshadow', '伏笔', '为后续节点埋下的微弱征兆'];
+        if (event?.nodeId > 0) return ['canon', '原典', '对应原作脉络中的节点'];
+        return ['interlude', '卷间', '事件之间的原创日常或支线'];
+    }
+    function codexAnchorLabel(state) {
+        const view = state?.lorecodexMode ? director.lorecodex?.getStatusView?.(context(), state) : null;
+        if (typeof view?.anchorLabel === 'string' && view.anchorLabel.trim()) return view.anchorLabel.trim();
+        const order = state?.lorecodexState?.canonCursorOrder;
+        return Number.isFinite(order) ? `第 ${order} 章` : '';
+    }
+    function codexContextLine(state) {
+        const view = state?.lorecodexMode ? director.lorecodex?.getStatusView?.(context(), state) : null;
+        const st = state?.lorecodexState;
+        const anchor = codexAnchorLabel(state);
+        const phase = codexPhaseNames[view?.phase || st?.phase] || '卷间休整';
+        const divCount = Number.isFinite(view?.divergenceCount) ? view.divergenceCount
+            : (Array.isArray(st?.divergenceNotes) ? st.divergenceNotes.length : 0);
+        const parts = [anchor || '等待定位', phase];
+        if (divCount > 0) parts.push(`已偏移 ${divCount} 处`);
+        return parts.join(' · ');
+    }
     function renderPool(state) {
         const pending = state?.pendingEvent?.event;
-        const active = pending || state?.storyEpisode?.event || state?.majorEvent?.event
+        const codexMode = Boolean(state?.lorecodexMode);
+        const active = pending || state?.lorecodexEpisode?.event || state?.storyEpisode?.event || state?.majorEvent?.event
             || (state?.progression?.started && !state.progression.awaitingNext ? state.progression.event : null);
         const candidates = state?.eventPool || [];
         const guideId = state?.discussion?.guide?.id;
-        const guidedPool = !!guideId && (state.storyMode ? state.storyPoolGuideId : state.stagePoolGuideId) === guideId;
+        const guidedPool = !!guideId && (codexMode ? state.lorecodexPoolGuideId : state.storyMode ? state.storyPoolGuideId : state.stagePoolGuideId) === guideId;
         const scene = state?.poolGenerated ? state.poolScene : null;
-        const key = JSON.stringify([state?.owner, state?.storyMode, !!pending, active, candidates, guidedPool, scene]);
+        const codexSummary = codexMode ? codexContextLine(state) : '';
+        const key = JSON.stringify([state?.owner, codexMode, state?.lorecodexSubMode, codexSummary, state?.storyMode, !!pending, active, candidates, guidedPool, scene]);
         if (key === poolKey) return;
         poolKey = key; candidatePage = 0;
         const list = get('pool-list'), all = candidates;
-        get('pool-count').textContent = (state?.storyMode ? '剧情候选' : '剩余候选') + ' · ' + all.length;
+        get('pool-count').textContent = (codexMode ? '典籍候选' : state?.storyMode ? '剧情候选' : '剩余候选') + ' · ' + all.length;
         const el = (tag, value, cls) => {
             const node = doc.createElement(tag);
             if (value != null) node.textContent = value;
@@ -485,8 +524,10 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
             const heading = el('div', null, 'red-scene-heading');
             heading.append(el('strong', '☾ 当前场景'), el('small', '生成事件池时'));
             const grid = el('dl');
-            for (const [label, value] of [['时间', scene.time], ['剧情阶段', scene.stage],
-                ['所在地点', scene.location], ['在场人物', scene.characters]]) {
+            const rows = [['时间', scene.time], ['剧情阶段', scene.stage],
+                ['所在地点', scene.location], ['在场人物', scene.characters]];
+            if (codexMode) rows.push(['典籍脉络', codexSummary]);
+            for (const [label, value] of rows) {
                 const item = el('div');
                 item.append(el('dt', label), el('dd', value || '—'));
                 grid.append(item);
@@ -499,7 +540,8 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
                 const hero = el('div', null, 'red-selected');
                 const detail = el('details');
                 detail.append(el('summary', '查看事件内容'), el('p', sceneDetail(active)));
-                hero.append(el('small', pending ? '本轮已抽取' : '当前事件'), el('h2', active.title),
+                const heroKind = codexMode ? (active.nodeId > 0 ? ' · 原典节点' : ' · 卷间逸事') : '';
+                hero.append(el('small', (pending ? '本轮已抽取' : '当前事件') + heroKind), el('h2', active.title),
                     el('small', pending ? (state.progressionMode && !state.pendingEvent.confirmed ? '等待确认' : '下次回复时生效') : '持续推进中'), detail);
                 list.append(hero);
             }
@@ -511,7 +553,15 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
             for (const [i, event] of all.slice(first, first + 4).entries()) {
                 const detail = el('details'), summary = el('summary');
                 summary.append(el('i', String(first + i + 1).padStart(2,'0')), el('span', event.title));
-                if (guidedPool) summary.append(el('small', '本次方向'));
+                if (codexMode) {
+                    const [loreKind, badgeText, badgeTitle] = codexBadgeInfo(event);
+                    const badge = el('small', badgeText, 'red-lore-badge');
+                    badge.dataset.loreKind = loreKind;
+                    badge.title = badgeTitle;
+                    summary.append(badge);
+                } else if (guidedPool) {
+                    summary.append(el('small', '本次方向'));
+                }
                 detail.append(summary, el('p', sceneDetail(event))); rows.append(detail);
             }
             list.append(rows);
@@ -538,18 +588,24 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         if (!sameChat && replacement.open) replacement.close('keep');
         const settingsView = state || director.settingsState();
         const storyActive = Boolean(settingsView?.storyMode);
+        const codexActive = Boolean(settingsView?.lorecodexMode);
         applyAppearance(settingsView);
         if (!window.hidden) directory.refresh(settingsView);
         const inDoupo = linked(context(),state);
         const storyLabel = inDoupo ? '斗破剧情' : '黄昏剧情';
         if (storyIntro.open && (inDoupo || !sameChat || !storyActive)) closeStoryIntro();
         if (storyIntro.open) refreshReading(state);
-        for (const surface of [window, eventWindow, diceDock]) surface.classList.toggle('red-dusk', storyActive);
+        for (const surface of [window, eventWindow, diceDock]) {
+            surface.classList.toggle('red-dusk', storyActive);
+            surface.classList.toggle('red-lorecodex', codexActive);
+        }
+        const codexSub = codexSubNames[settingsView?.lorecodexSubMode] || '半还原';
         for (const control of [storySwitch, storyHeadSwitch]) {
-            control.textContent = inDoupo ? '斗破模式 ☀' : storyActive ? '剧情模式 ☀' : '随机模式 ☾';
+            control.textContent = inDoupo ? '斗破模式 ☀' : codexActive ? '典籍模式' : storyActive ? '剧情模式 ☀' : '随机模式 ☾';
             control.title = inDoupo ? '当前角色卡已自动进入斗破模式。'
+                : codexActive ? `当前为典籍（${codexSub}）。点击切回随机模式（结束当前事件并清空候选）`
                 : storyActive ? '切回随机模式（废弃当前池和剧情）' : '切换黄昏剧情模式（废弃当前池和事件）';
-            control.setAttribute('aria-pressed', String(storyActive)); control.disabled = director.busy;
+            control.setAttribute('aria-pressed', String(storyActive || codexActive)); control.disabled = director.busy;
             control.setAttribute('aria-disabled', String(inDoupo || director.busy));
         }
         if (owner !== currentOwner) { owner = currentOwner; shownFailureId = null; input.value = ''; notice = ''; eventNotice = ''; transcriptKey = ''; pendingId = null; get('event-reveal').open = false; eventWindow.hidden = true; mini('reveal').open = false; }
@@ -560,12 +616,15 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         get('default-persona').value = normalizePersona(ctx.extensionSettings?.[PERSONA_PREFERENCES_KEY]?.defaultPersona);
         get('default-persona').disabled = !ctx.extensionSettings;
         input.placeholder = `说说你想要的方向，也可以让${persona.name}提建议…\nEnter 发送，Shift+Enter 换行`;
-        const key = JSON.stringify([disc?.messages, disc?.persona, Boolean(director.discussion?.chatTask)]);
+        const key = JSON.stringify([disc?.messages, disc?.persona, Boolean(director.discussion?.chatTask), codexActive]);
         if (key !== transcriptKey) {
             transcriptKey = key; const log = get('messages'); log.replaceChildren();
             if (!disc?.messages.length) {
                 const intro = doc.createElement('div'); intro.className = 'red-chat-intro';
-                intro.innerHTML = `<span class="red-intro-moon" aria-hidden="true">${persona.mark}</span><strong>和${persona.name}一起想想故事的下一步</strong><p>描述你想要的氛围、变化或禁忌。没有想法时，${persona.name}也可以提出建议。</p><button type="button" data-starter="接下来可以发生什么？给我几个自然的方向。">接下来可以发生什么？</button><button type="button" data-starter="帮我梳理当前剧情，再建议一个适合的小变化。">帮我理一理当前剧情</button>`; log.append(intro);
+                const starters = codexActive
+                    ? ['这段空档期适合发生什么小事？给我几个自然的方向。', '这段空档期适合发生什么小事？', '帮我理一理当前的原作脉络与人物，再建议一个适合的小变化。', '帮我理一理当前的原作脉络与人物']
+                    : ['接下来可以发生什么？给我几个自然的方向。', '接下来可以发生什么？', '帮我梳理当前剧情，再建议一个适合的小变化。', '帮我理一理当前剧情'];
+                intro.innerHTML = `<span class="red-intro-moon" aria-hidden="true">${persona.mark}</span><strong>和${persona.name}一起想想故事的下一步</strong><p>描述你想要的氛围、变化或禁忌。没有想法时，${persona.name}也可以提出建议。</p><button type="button" data-starter="${starters[0]}">${starters[1]}</button><button type="button" data-starter="${starters[2]}">${starters[3]}</button>`; log.append(intro);
             }
             for (const message of disc?.messages || []) {
                 const bubble = doc.createElement('article'); bubble.className = `red-bubble red-${message.role}`;
@@ -583,8 +642,8 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
             const text = doc.createElement('span');
             const guidePreparing = director.fill?.guideId === disc.guide.id;
             const drawn = state.pendingEvent?.guideId === disc.guide.id;
-            const guideReady = drawn || (state.stagePoolGuideId === disc.guide.id || state.storyPoolGuideId === disc.guide.id) && state.eventPool.length;
-            const deferred = !storyActive && !guideReady && state.progression?.started && !state.progression.awaitingNext;
+            const guideReady = drawn || (state.stagePoolGuideId === disc.guide.id || state.storyPoolGuideId === disc.guide.id || state.lorecodexPoolGuideId === disc.guide.id) && state.eventPool.length;
+            const deferred = !storyActive && !codexActive && !guideReady && state.progression?.started && !state.progression.awaitingNext;
             text.textContent = guidePreparing ? '正在更新事件池…'
                 : drawn ? `已抽取「${state.pendingEvent.event.title}」· ${state.pendingEvent.confirmed ? '等待主聊天回复' : '请确认并推进'}`
                 : deferred ? '已确认 · 下一阶段生成时使用'
@@ -618,15 +677,20 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         button('clear').disabled = !state || running; input.disabled = !state;
         get('notice').textContent = notice || disc?.error || '';
         const pending = state?.pendingEvent?.event;
-        const current = state?.storyEpisode?.event || pending || state?.progression?.event || state?.majorEvent?.event;
+        const current = state?.lorecodexEpisode?.event || state?.storyEpisode?.event || pending || state?.progression?.event || state?.majorEvent?.event;
         if (pendingId !== (current?.id || null)) { pendingId = current?.id || null; get('event-reveal').open = false; mini('reveal').open = false; eventNotice = ''; }
         get('enable-events').checked = Boolean(state?.enabled); get('enable-events').disabled = !state;
         mini('enabled').checked = Boolean(state?.enabled); mini('enabled').disabled = !state;
         const diceMode = state?.diceMode || 'pool';
+        const instantCard = mini('dice-mode').querySelector('[data-mode-card="instant"]');
+        if (instantCard) {
+            instantCard.querySelector('strong').textContent = codexActive ? '卷间即时' : '即时投掷';
+            instantCard.querySelector('small').textContent = codexActive ? '临时抽取一段卷间逸事' : '围绕眼前情境，即时生成并抽取';
+        }
         mini('dice-mode').dataset.mode = diceMode;
-        mini('dice-mode').hidden = storyActive;
-        mini('dice-mode').setAttribute('aria-label', `切换投掷方式，当前${diceMode === 'instant' ? '即时投掷' : '常规投掷'}`);
-        mini('dice-mode').disabled = !state || director.busy || Boolean(director.fill || state.majorEvent || state.progression);
+        mini('dice-mode').hidden = storyActive || Boolean(codexActive && state?.lorecodexEpisode);
+        mini('dice-mode').setAttribute('aria-label', `切换投掷方式，当前${diceMode === 'instant' ? (codexActive ? '卷间即时' : '即时投掷') : '常规投掷'}`);
+        mini('dice-mode').disabled = !state || director.busy || Boolean(director.fill || state.majorEvent || state.progression || state.lorecodexEpisode);
         get('event-count').textContent = state ? `${state.eventPool.length} / ${disc?.guide ? 3 : state.targetCount}` : '—';
         get('event-trigger-label').textContent = state?.diceMode === 'instant' ? '即时情境' : state?.progressionMode ? '事件推进' : state?.fixedRoundEnabled ? '固定回合触发' : '触发概率';
         get('event-probability').textContent = state ? (state.diceMode === 'instant' ? '手动 · 一次' : state.progressionMode ? `共 ${state.progressionCycles} 个后续` : state.fixedRoundEnabled ? `每 ${state.fixedRoundInterval} 回合` : `${state.triggerProbability}%`) : '—';
@@ -668,7 +732,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         const poolSize = state?.eventPool?.length || (disc?.guide ? 3 : state?.targetCount);
         if (current?.id && sameChat && lastRoll !== current.id) wakeDice();
         lastRoll = current?.id;
-        dice.update(currentOwner, storyActive, poolSize, current);
+        dice.update(currentOwner, codexActive ? 'codex' : storyActive, poolSize, current);
         const result = current?.rollNumber ? 'D' + current.rollFaces + ' · ' + current.rollNumber : '';
         get('dice-label').textContent = result || '投掷设置';
         const diceTitle = (result ? result + '，' : '') + '打开骰子小窗';
@@ -684,12 +748,15 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
             else restoreDice();
         }
         const major = state?.progression || state?.majorEvent;
-        const episode = storyActive ? state?.storyEpisode : null;
+        const episode = codexActive ? state?.lorecodexEpisode : storyActive ? state?.storyEpisode : null;
+        const codexIsInterlude = Boolean(codexActive && episode && !(episode.event?.nodeId > 0));
         const track = episode || major;
         const item = track?.event || (!needsConfirmation && pending);
         const ordinary = state?.majorEvent?.ordinary;
-        const kind = episode ? (inDoupo ? 'doupo' : 'story') : state?.progression ? 'chain' : major && !ordinary ? 'major' : 'normal';
-        const label = episode ? storyLabel : state?.progression ? '事件推进' : track ? '事件进度' : '随机事件';
+        const kind = codexActive && episode ? (codexIsInterlude ? 'lorecodex-interlude' : 'lorecodex')
+            : episode ? (inDoupo ? 'doupo' : 'story') : state?.progression ? 'chain' : major && !ordinary ? 'major' : 'normal';
+        const label = codexActive && episode ? (codexIsInterlude ? '卷间逸事' : '原典节点')
+            : episode ? storyLabel : state?.progression ? '事件推进' : track ? '事件进度' : '随机事件';
         const stage = state?.progression;
         const fraction = stage?.awaitingNext ? '待续' : stage?.stageIndex === 0 && !item?.danger ? '起始' : track
             ? (track.ending === 'smart' && track.turns >= track.duration ? track.turns + ' 回合' : track.turns + '/' + track.duration)
@@ -710,7 +777,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
                 cancelCue = playArrival(storyCue, item, storyActive, reducedMotion.matches, () => {
                     hideStoryCue();
                     if (!disposed) refresh();
-                });
+                }, codexActive);
             }
         }
         const turn = !flash && storyCue.hidden ? progressId : null;
@@ -762,7 +829,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         trackHead.setAttribute('aria-expanded', String(showDetails));
         trackEnd.hidden = !track || !showDetails;
         trackEnd.disabled = director.busy || actionRunning;
-        trackEnd.textContent = episode ? '结束当前剧情' : stage ? '结束事件推进' : '结束当前事件';
+        trackEnd.textContent = codexActive && episode ? '结束当前事件' : episode ? '结束当前剧情' : stage ? '结束事件推进' : '结束当前事件';
         const panel = window.querySelector('[data-major-card]');
         panel.hidden = !track;
         panel.querySelector('small').textContent = label + stageText;
@@ -797,7 +864,44 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         rollMini.disabled = !state?.enabled || (pending ? button('reroll').disabled
             : director.busy || preparing || actionRunning || Boolean(failure));
         retry.textContent = preparing || actionRunning ? '正在重试…' : failure?.action || '重新生成';
-        if (storyActive) {
+        if (codexActive) {
+            const view = director.lorecodex?.getStatusView?.(ctx, state);
+            const readyBook = view ? view.status === 'ready' || view.status === 'v1' : Boolean(state?.lorecodexState?.corpusId);
+            const anchor = codexAnchorLabel(state);
+            const phaseLabel = codexPhaseNames[view?.phase || state?.lorecodexState?.phase] || '卷间休整';
+            const title = episode?.event.title || pending?.title || (readyBook ? '等待下一段书卷新章' : '尚未连接原作书库');
+            const hint = episode
+                ? `${codexIsInterlude ? '卷间逸事' : '原典节点'} · 已展开 ${episode.turns} 回合。继续主聊天，按设定方式收尾；不满意可重新投掷。`
+                : pending
+                    ? '下一次回复时生效'
+                    : readyBook
+                        ? `${anchor ? `当前停驻于「${anchor}」· ` : ''}${phaseLabel}。点击投掷即可准备下一段故事。`
+                        : view?.status === 'missing'
+                            ? '当前环境未启用外置原作书库扩展，可在设置中切回其他玩法。'
+                            : '请先在原作书库插件中绑定一本书，再回到「设置 → 玩法偏好」刷新连接。';
+            get('event-trigger-label').textContent = '外置书库';
+            get('event-probability').textContent = readyBook ? (anchor || '等待定位') : '等待绑定书库';
+            get('event-label').textContent = episode ? '典籍 · 持续推进' : `典籍 · ${codexSub} · ${phaseLabel}`;
+            get('event-title').textContent = title;
+            get('event-hint').textContent = episode ? (episode.event.summary || '继续主聊天以推进事件') : hint;
+            get('event-reveal').hidden = !(episode || pending);
+            get('event-content').textContent = sceneDetail(episode?.event || pending);
+            window.querySelector('.red-event-footnote').textContent = readyBook
+                ? '初月只读取已绑定的外置原作书库，不会改动书库全局进度。可随时切换演绎方式、重投或结束。'
+                : '在书库插件绑定一本书后即可启程；也可以随时切回微澜、变奏、命轨或黄昏。';
+            if (!failed && !preparing && !actionRunning) {
+                mini('label').textContent = get('event-label').textContent;
+                mini('title').textContent = title;
+                mini('hint').textContent = hint;
+            }
+            if (preparing) mini('hint').textContent = director.fill?.kind === 'instant'
+                ? '正在读取眼前情境，临时抽取一段卷间逸事…'
+                : '正在翻阅原作脉络与近期正文，准备候选…';
+            mini('reveal').hidden = !(episode || pending) || failed;
+            mini('content').textContent = sceneDetail(episode?.event || pending);
+            button('reroll').disabled = !state?.enabled || director.busy || preparing || actionRunning;
+            rollMini.disabled = !state?.enabled || director.busy || preparing || actionRunning || Boolean(failure);
+        } else if (storyActive) {
             const title = episode?.event.title || (state?.storyHalted ? '剧情已停止' : '等待下一段剧情');
             const hint = episode ? `依据 ${episode.reference || episode.date || state.storyReferenceLabel || state.storyDate || '当前剧情'} · 已展开 ${episode.turns} 回合。继续主聊天，按设定方式收尾；不满意可重新投掷。`
                 : inDoupo && !state.enabled ? '斗破联动已开启。勾选「开启随机事件」后即可投掷。'
@@ -865,7 +969,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
                 eventNotice = '暂无可替换的候选，已保留当前事件。'; return;
             }
             eventNotice = replacing && done ? (current.pendingEvent?.confirmed === false ? '已投掷新事件，确认后开始推进。' : '新事件将在下一次回复时生效。')
-                : action === 'end-major' && done ? (current?.storyMode ? '当前剧情已结束，等待你再次投掷。' : '当前事件线已结束，恢复普通事件池。') : done ? (['prepare-pool', 'regenerate-pool'].includes(action)
+                : action === 'end-major' && done ? (current?.lorecodexMode ? '当前事件已结束，等待你再次投掷。' : current?.storyMode ? '当前剧情已结束，等待你再次投掷。' : '当前事件线已结束，恢复普通事件池。') : done ? (['prepare-pool', 'regenerate-pool'].includes(action)
                     ? (current?.pendingEvent ? '事件池已更新，已抽取新事件。' : '事件池已更新。') : '')
                     : current?.poolGenerated && !current.eventPool.length && !current.discussion.guide && !current.refillStopped
                         ? '本轮没有剩余候选，可以手动更新事件池。' : '本次未启用新事件，请检查连接或稍后重试。';
@@ -940,7 +1044,8 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
             else if (action === 'reroll') {
                 if (missingSetup()) { open('settings'); return; }
                 if (director.state()?.refillStopped && director.state()?.generationFailure) { void eventAction('retry', true); return; }
-                void eventAction(director.state()?.pendingEvent || director.state()?.storyEpisode ? 'reroll' : 'roll', true);
+                const cur = director.state();
+                void eventAction(cur?.pendingEvent || cur?.storyEpisode || cur?.lorecodexEpisode ? 'reroll' : 'roll', true);
                 return;
             }
             else if (['prepare-pool', 'regenerate-pool', 'end-major', 'confirm-event'].includes(action)) { void eventAction(action); return; }
@@ -1004,7 +1109,10 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
             refresh();
         }
         else if (['roll','retry'].includes(action) && missingSetup()) { eventWindow.hidden = true; open('settings'); }
-        else if (action === 'roll') void eventAction(director.state()?.pendingEvent || director.state()?.storyEpisode ? 'reroll' : 'roll');
+        else if (action === 'roll') {
+            const cur = director.state();
+            void eventAction(cur?.pendingEvent || cur?.storyEpisode || cur?.lorecodexEpisode ? 'reroll' : 'roll');
+        }
         else if (action === 'retry') void eventAction('retry');
         else if (action === 'confirm-event') void eventAction('confirm-event');
         else if (action === 'logs') { eventWindow.hidden = true; open('logs'); }

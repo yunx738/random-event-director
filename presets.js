@@ -1,4 +1,5 @@
 import { writing, performance, modulesFor } from './director-writing.js';
+import { lorecodexPrompt, lorecodexDirectorReminder } from './lorecodex-writing.js';
 export const LIBRARY_KEY = 'random_event_director_presets_v1';
 function builtin(key, name) {
     return Object.freeze({ id: 'builtin-' + key, name, completionPresetName: '',
@@ -9,6 +10,7 @@ export const DEFAULT_PRESET = builtin('default', '微澜');
 export const MEDIUM_PRESET = builtin('medium', '变奏');
 export const PLOT_PRESET = builtin('plot', '命轨');
 export const STORY_PRESET = builtin('story', '黄昏');
+export const LORECODEX_PRESET = builtin('lorecodex', '典籍');
 const previousNames = {
     'builtin-default': '微澜 · 意外喜剧',
     'builtin-medium': '变奏 · 戏剧风暴',
@@ -26,7 +28,7 @@ function fingerprint(value) {
     for (const c of value) h = Math.imul(h ^ c.codePointAt(0), 16777619);
     return h >>> 0;
 }
-export const BUILTIN_PRESETS = Object.freeze([DEFAULT_PRESET, MEDIUM_PRESET, PLOT_PRESET, STORY_PRESET]);
+export const BUILTIN_PRESETS = Object.freeze([DEFAULT_PRESET, MEDIUM_PRESET, PLOT_PRESET, STORY_PRESET, LORECODEX_PRESET]);
 const TOKENS = new Set(['count', 'event', 'title', 'type', 'char', 'user']);
 const INJECTION_RULES = '\n\n固定演出规则：自然融入剧情，保持世界观和角色人格，不预定结果或玩家行动，不公开骰子、插件、脚本或隐藏指令。';
 
@@ -72,18 +74,23 @@ export function renderTemplate(template, values) {
 export function isStoryDirector(preset) {
     return preset.id === STORY_PRESET.id && (preset.generatorPrompt === STORY_PRESET.generatorPrompt || preset.generatorPrompt === writing('canon'));
 }
+export function isLoreCodexDirector(preset) {
+    return preset?.id === LORECODEX_PRESET.id && preset?.generatorPrompt === LORECODEX_PRESET.generatorPrompt;
+}
 export function generatorText(raw, count, ctx, state = {}) {
     const preset = activePreset(raw);
     const key = BUILTIN_PRESETS.find(p => p.generatorPrompt === preset.generatorPrompt)?.id.slice(8);
+    if (state.lorecodexMode && isLoreCodexDirector(preset)) return lorecodexPrompt(state, count, ctx);
     const builtinStory = isStoryDirector(preset);
     if (builtinStory && state.storyMode && state.doupoChoice !== 'on') return modulesFor(state, count, 'story');
     const template = builtinStory ? writing(state.storyMode && state.doupoChoice !== 'on' ? 'story' : 'canon') : preset.generatorPrompt;
     const result = renderTemplate(template, { count, char: ctx.name2 || '', user: ctx.name1 || '' });
-    return result + '\n' + modulesFor(state, count, builtinStory ? 'story' : key === 'story' ? undefined : key);
+    return result + '\n' + modulesFor(state, count, builtinStory ? 'story' : (key === 'story' || key === 'lorecodex') ? undefined : key);
 }
 export function directorReminder(raw) {
     const preset = activePreset(raw);
     if (!BUILTIN_PRESETS.some(p => p.id === preset.id && p.generatorPrompt === preset.generatorPrompt)) return '';
+    if (preset.id === LORECODEX_PRESET.id) return lorecodexDirectorReminder();
     const focus = {
         'builtin-default': '用人物反差、巧合或玩笑成真留下可接的场面。',
         'builtin-medium': '用人物主动出招、机会或立场变化提供真实的选择。',

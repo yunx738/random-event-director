@@ -59,7 +59,7 @@ export class StoryRefinement {
         // Match history with the captured raw floors before replacing recent_story.
         const story = JSON.stringify({ recent_story: source.recent });
         const owner = ctx.chatMetadata;
-        const mode = !!state.storyMode;
+        const mode = state.lorecodexMode ? 'lc:' + (state.lorecodexSubMode || 'semi') : state.storyMode ? 'dusk' : 'std';
         const connection = d.connection?.read();
         const key = JSON.stringify([state.owner, mode, connection?.endpoint, connection?.model, story]);
         const details = { contextMessages: source.recent.length, rawRecentChars: source.rawRecentChars, cleanedRecentChars: source.cleanedRecentChars };
@@ -67,7 +67,8 @@ export class StoryRefinement {
             const current = d.context();
             if (d.disposed || current.chatMetadata !== owner) return false;
             const live = d.state(current);
-            return live?.semanticRefinement && live.owner === state.owner && !!live.storyMode === mode && input(current, live, source) === story;
+            const liveMode = live?.lorecodexMode ? 'lc:' + (live.lorecodexSubMode || 'semi') : live?.storyMode ? 'dusk' : 'std';
+            return live?.semanticRefinement && live.owner === state.owner && liveMode === mode && input(current, live, source) === story;
         };
         if (!snapshot()) throw new GenerationError('context-changed', '近期剧情已变化，请重新生成');
         let entry = this.#entries.get(owner);

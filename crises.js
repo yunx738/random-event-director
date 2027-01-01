@@ -1,24 +1,32 @@
 import { durationGuide } from './major-events.js';
-import { activePreset, DEFAULT_PRESET, MEDIUM_PRESET } from './presets.js';
+import { activePreset, DEFAULT_PRESET, MEDIUM_PRESET, LORECODEX_PRESET } from './presets.js';
 import { finishTwilight } from './twilight-writing.js';
 import { poolInspiration } from './inspiration.js';
 
 // One decision per generated batch. Nothing is sampled when a candidate is drawn.
-export function crisisRule(messages, state, rng, existing = [], avoid, count = state.targetCount) {
-    if (avoid) messages.push({ role: 'user', content: [
+export function crisisRule(messages, state, rng, existing = [], avoid, count = state.targetCount, options = {}) {
+    if (avoid && !options.skipRulesAppend) messages.push({ role: 'user', content: [
         '【玩家本次剧情偏好】',
         '玩家主动放弃了以下事件：' + avoid.title + '｜' + (avoid.core || avoid.content),
         '本次请探索其他剧情方向，避免重新生成与该事件具有相同核心矛盾、发展目标或介入方式的候选。',
         '尊重正文中已经发生的事实，让故事自然转向新的发展方向。',
     ].join('\n') });
     const preset = activePreset(state.directorPreset);
-    const chance = preset.id === DEFAULT_PRESET.id ? 0 : preset.id === MEDIUM_PRESET.id ? 50 : 75;
+    const lorecodexChance = Number.isFinite(options.crisisChanceOverride)
+        ? Math.max(0, Math.min(100, options.crisisChanceOverride))
+        : state.lorecodexSubMode === 'canon' ? 20 : state.lorecodexSubMode === 'sandbox' ? 50 : 40;
+    const chance = (state.lorecodexMode || preset.id === LORECODEX_PRESET.id) ? lorecodexChance
+        : preset.id === DEFAULT_PRESET.id ? 0 : preset.id === MEDIUM_PRESET.id ? 50 : 75;
     const enabled = state.allowCrises !== false && chance > 0 && !state.majorEvent &&
         state.diceMode !== 'instant' && !existing.some(e => e.danger);
     const eligible = enabled && rng(100) < chance;
-    const canon = enabled && state.storyMode && (state.doupoChoice === 'on' || state.storyIndex?.storyMode === 'structured');
-    const rule = { eligible, canon };
-    const ideas = poolInspiration(messages, state, preset.id, count, eligible);
+    const canon = enabled && (
+        (state.storyMode && (state.doupoChoice === 'on' || state.storyIndex?.storyMode === 'structured'))
+        || (state.lorecodexMode && state.lorecodexSubMode === 'canon')
+    );
+    const ideas = poolInspiration(messages, state, preset.id, count, eligible, Math.random, options.isMicro === true);
+    const rule = { eligible, canon, chance, ideas };
+    if (options.skipRulesAppend) return rule;
     if (finishTwilight(messages, state, rule, ideas)) return rule;
     const rules = [
         ...(ideas ? [ideas] : []),
@@ -27,10 +35,13 @@ export function crisisRule(messages, state, rng, existing = [], avoid, count = s
         eligible ? '本池允许但不要求生成一项重大危机。完全安全或缺少前因时不要制造危机。'
             : '本池不要额外安排随机重大危机。',
     ];
+    if (options.crisisScaleNote) rules.push(options.crisisScaleNote);
     if (state.storyMode) {
         rules.push('黄昏剧情倾向约六成常规、两成有利、两成不利，随当前局势调整，不凑数。考虑突破困局的机遇、旧选择的反噬和迫近的威胁，危机计入不利项。保持原有剧情前置与时间顺序。');
         if (state.doupoChoice !== 'on' && (eligible || canon)) rules.push('危机要符合世界和题材。修行或冒险可以面临传承与地区存续的威胁，现代生活可以面临生计变故，感情可以面临长期信任或未来道路的重大选择，经营可以面临关键供应中断。仅按已有铺垫取用，不因题材硬造危机。');
         if (canon) rules.push('若原著危机在本局确已迫近且全部前置成立，仍可呈现，不能复活已化解的危机。仅此情况同时标 danger:true 和 canonDanger:true，可不受随机资格限制。');
+    } else if (state.lorecodexMode && canon) {
+        rules.push('若原作既定危机在当前阶段确已迫近且全部前置成立，仍可呈现，不能复活已化解的危机。仅此情况同时标 danger:true 和 canonDanger:true，可不受随机资格限制。');
     }
     if (eligible || canon) rules.push('仅在危险来源有明确依据、不介入可能造成严重且难以挽回的损失、仍有应对余地时才可标 danger:true。不确定时填 false。' +
         '全池至多一项且占用重大名额。危机的 severity 必须为 major，weight 固定为 20，优先于通常的重大权重规则。' +
