@@ -231,24 +231,23 @@ test('sampleWindow (增强版 v2): 优先调用 lore_get_window + getCorpusMeta�
 
     assert.equal(bundle.tier, 'v2');
     assert.equal(bundle.ok, true);
-    assert.ok(calls.some(c => c.tool === 'lore_get_window' && c.args.includeFutureExcerpts === true && c.opts.strictSpoilerGate === true));
-    assert.ok(calls.some(c => c.tool === 'lore_get_character' && c.opts.strictSpoilerGate === true));
+    assert.ok(calls.some(c => c.tool === 'lore_get_window' && c.args.includeFutureExcerpts === true && !c.opts.strictSpoilerGate));
+    assert.ok(calls.some(c => c.tool === 'lore_get_character' && !c.opts.strictSpoilerGate));
 
-    // Future bucket must be rich for the director
-    assert.equal(bundle.futureBucket.onionLockMode, 'half');
+    // Future bucket keeps upcoming horizon without onionLockMode / forDirectorOnly / mechanical invariants
+    assert.equal(bundle.futureBucket.onionLockMode, undefined);
     assert.equal(bundle.futureBucket.lookaheadAnchors.length, 1);
     assert.deepEqual(bundle.futureBucket.lookaheadAnchors[0].keyItems, ['暗红封蜡', '旧账本']);
     assert.equal(bundle.futureBucket.upcomingScenes.length, 1);
-    assert.equal(bundle.futureBucket.upcomingScenes[0].forDirectorOnly, true);
+    assert.equal(bundle.futureBucket.upcomingScenes[0].forDirectorOnly, undefined);
     assert.ok(bundle.futureBucket.upcomingScenes[0].directorBrief.includes('调换名录'));
     assert.ok(!bundle.futureBucket.upcomingScenes[0].directorBrief.includes('lorecodex_oracle_orchestration'));
     assert.equal(bundle.futureBucket.futureAppearances.length, 1);
-    assert.ok(bundle.futureBucket.futureInvariants.length >= 2);
+    assert.equal(bundle.futureBucket.futureInvariants.length, 0);
 
-    // Character past/future cognitive isolation
+    // Character keeps full canonProfiles/wikiPages intact without stripping later chapters
     const lu = bundle.castAndWorldBucket.characters[0];
     assert.ok(lu.summaryBody.includes('当前性格克制'));
-    assert.ok(!lu.summaryBody.includes('终章成为盟主'));
     assert.equal(lu.unlockedAppearances.length, 1);
     assert.equal(lu.futureAppearances.length, 1);
     assert.equal(lu.hasFutureArcs, true);
@@ -366,7 +365,7 @@ test('sampleWindow (sandbox): 冻结 baselineOrder 不锁未来剧情，但仍�
     });
     assert.equal(bundle.corpus.cursorOrder, 5);
     assert.equal(bundle.corpus.baselineOrder, 5);
-    assert.equal(bundle.futureBucket.onionLockMode, 'off');
+    assert.equal(bundle.futureBucket.onionLockMode, undefined);
     assert.equal(bundle.futureBucket.lookaheadAnchors.length, 0);
     assert.equal(bundle.futureBucket.upcomingScenes.length, 0);
     assert.equal(bundle.futureBucket.futureAppearances.length, 0);
@@ -575,13 +574,17 @@ test('buildPoolMessages: 严格 9 层防近因劫持顺序 + futureBucket 传入
     const parsedMat = JSON.parse(msgs[2].content);
     assert.equal(parsedMat.source_rule, LORECODEX_SOURCE_RULE);
     assert.ok(parsedMat.futureBucket.upcomingScenes.length === 1);
-    assert.ok(parsedMat.characterCards[0].knowledgeBoundary.includes('不知道 futureBucket'));
+    assert.equal(parsedMat.futureBucket.onionLockMode, undefined);
+    assert.equal(parsedMat.futureBucket.upcomingScenes[0].forDirectorOnly, undefined);
+    assert.equal(parsedMat.futureInvariants, undefined);
+    assert.equal(parsedMat.characterCards[0].knowledgeBoundary, undefined);
     assert.equal(msgs[3].content, 'HISTORY_MARKER');
     assert.equal(msgs[4].content, 'SCENE_MARKER');
     assert.equal(msgs[5].content, 'BRIEF_MARKER');
     assert.equal(msgs[6].content, 'RULES_MARKER');
     assert.ok(msgs[7].content.includes('叙事文风'));
     assert.ok(msgs[8].content.includes(lorecodexDirectorReminder()));
+    assert.ok(msgs[8].content.includes('"detectedOrder":null,"divergence":""'));
 
     const allText = msgs.map(m => m.content).join('\n');
     assert.ok(!allText.includes('lorecodex_oracle_orchestration'));
@@ -612,7 +615,7 @@ test('buildEpisodeInjection: 区分开幕与持续回合、子模式提示与收
         turns: 0,
     });
     assert.ok(open.includes('[LoreCodex Event — private scene direction]'));
-    assert.ok(open.includes('【还原守护】'));
+    assert.ok(open.includes('【还原原作】'));
     assert.ok(open.includes('事件间隙原创'));
 
     const ongoing = buildEpisodeInjection({
@@ -633,12 +636,12 @@ test('buildEpisodeInjection: 区分开幕与持续回合、子模式提示与收
 // ============================================================
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { Director, config, KEY, DEFAULT_SETTINGS_KEY } from '../engine.js';
+import { Director, config, KEY, DEFAULT_SETTINGS_KEY, chatIdentity } from '../engine.js';
 import { Diagnostics } from '../diagnostics.js';
 import { nativeHeaderReference } from '../headers.js';
 import { mountLorecodexUI } from '../lorecodex-ui.js';
 
-test('跨仓契约验证: lorecodex-bridge 直连真实 oracle_bridge.js (lore_get_window + strictSpoilerGate + directorBrief 对象)', async t => {
+test('跨仓契约验证: lorecodex-bridge 直连真实 oracle_bridge.js (lore_get_window + 完整设定 + directorBrief 对象)', async t => {
     const bridgePath = '/home/antigravity/work/lorecodex/extension/st-tree-lore/oracle_bridge.js';
     if (!existsSync(bridgePath)) {
         t.skip('未检测到同级 lorecodex 仓库');
@@ -766,12 +769,10 @@ test('跨仓契约验证: lorecodex-bridge 直连真实 oracle_bridge.js (lore_g
     assert.ok(!brief.includes('[object Object]'));
     assert.ok(brief.includes('暗红封蜡') && brief.includes('调换'));
 
-    // Ensure strictSpoilerGate separated past profile vs future appearances/wiki
+    // Ensure no strictSpoilerGate censorship strips deep character profiles or future appearances
     const lu = bundle.castAndWorldBucket.characters.find(c => c.name === '陆川');
     assert.ok(lu);
     assert.ok(lu.summaryBody.includes('雨夜库房追回半枚铜印'));
-    assert.ok(!lu.summaryBody.includes('剧透秘闻'));
-    assert.ok(!lu.summaryBody.includes('未来档案'));
     assert.ok(lu.futureAppearances.some(f => f.order === 13 && f.arcId === 'arc_13'));
     assert.ok(bundle.futureBucket.futureAppearances.some(f => f.order === 13));
 
@@ -1199,7 +1200,7 @@ test('qa-verifier 回归: 字符串型 recentContext 提取人物/未来轨迹�
         { lorecodexSubMode: 'canon', targetCount: 6, lorecodexState: { phase: 'interlude', canonCursorOrder: 10 } },
         'S', 'H', 'B', 'R',
     );
-    assert.ok(msgs[8].content.includes('"scene":{"time":"","location":"","characters":[],"stage":""}'));
+    assert.ok(msgs[8].content.includes('"scene":{"time":"","location":"","characters":[],"stage":"","detectedOrder":null,"divergence":""}'));
 });
 
 test('实机回归: 真实 Director + LoreCodexMode + mountLorecodexUI 零 mock 联调、自动章节预热与 resyncCursorFromRecent', async () => {
@@ -1515,15 +1516,16 @@ test('方案 A: LIBRARIAN_TIMEOUT_MS >= 600000、config 默认开启与 buildLib
     assert.equal(canonBundle.librarianBucket.pastScenes.length, 1);
     assert.equal(canonBundle.librarianBucket.pastScenes[0].nodeId, 'sc_past');
     assert.equal(canonBundle.librarianBucket.futureScenes.length, 1);
-    assert.equal(canonBundle.librarianBucket.futureScenes[0].forDirectorOnly, true);
+    assert.equal(canonBundle.librarianBucket.futureScenes[0].forDirectorOnly, undefined);
+    assert.ok(canonBundle.librarianBucket.futureScenes[0].order > 5);
     assert.ok(!canonBundle.librarianBucket.guide.includes('lorecodex_oracle_orchestration'));
     assert.equal(canonBundle.librarianBucket.outlines.length, 2);
 
     const sandboxBundle = structuredClone(baseBundle);
     mergeLibrarianIntoBundle(sandboxBundle, libResp, { subMode: 'sandbox', cursorOrder: 5, mainPromptText: '', queries: qSand });
-    assert.equal(sandboxBundle.librarianBucket.futureScenes.length, 0);
-    assert.equal(sandboxBundle.librarianBucket.outlines.length, 1);
-    assert.equal(sandboxBundle.librarianBucket.outlines[0].arcId, 'a5');
+    assert.equal(sandboxBundle.librarianBucket.futureScenes.length, 1, 'sandbox keeps high-relevance librarian future scenes');
+    assert.equal(sandboxBundle.librarianBucket.futureScenes[0].forDirectorOnly, undefined);
+    assert.equal(sandboxBundle.librarianBucket.outlines.length, 2, 'sandbox keeps all relevant librarian outlines');
 });
 
 test('方案 A 端到端: canon/semi/sandbox 三态均真调 askLibrarian、注入第 3 层 librarianEvidence、落诊断日志且开关可关闭', async () => {
@@ -1671,17 +1673,13 @@ test('方案 A 端到端: canon/semi/sandbox 三态均真调 askLibrarian、注�
             const msgs = poolMessagesByCall[beforePool];
             assert.ok(msgs.length === 9 || (msgs.length === 10 && msgs[9].content.includes('本次生成事件时顺便识别正文格式')),
                 `${subMode} must preserve 9-layer message stack (optional 10th requestReading)`);
-            assert.ok(msgs[8].content.includes('【典籍终审提醒】'), `${subMode} layer 8 must be director reminder`);
+            assert.ok(msgs[8].content.includes('【典籍提醒】'), `${subMode} layer 8 must be director reminder`);
             const layer3 = JSON.parse(msgs[2].content);
             assert.ok(layer3.librarianEvidence, `${subMode} must inject librarianEvidence in layer 3`);
             assert.ok(layer3.librarianEvidence.guide.includes('陆川说话时的停顿'));
             assert.ok(layer3.librarianEvidence.pastScenes.some(sc => sc.title === '灯下对账'));
-            if (subMode === 'sandbox') {
-                assert.equal(layer3.librarianEvidence.futureScenes.length, 0, 'sandbox must strip future spoiler scenes');
-            } else {
-                assert.equal(layer3.librarianEvidence.futureScenes.length, 1);
-                assert.equal(layer3.librarianEvidence.futureScenes[0].forDirectorOnly, true);
-            }
+            assert.equal(layer3.librarianEvidence.futureScenes.length, 1, `${subMode} must keep high-relevance futureScenes`);
+            assert.equal(layer3.librarianEvidence.futureScenes[0].forDirectorOnly, undefined);
         }
 
         // Verify diagnostic logs captured both local sampling and librarian retrieval
@@ -1749,5 +1747,229 @@ test('方案 A UI: lorecodex-ui 渲染 lorecodexLibrarian 月亮开关并展示�
     assert.ok(phaseNoteEl.textContent.includes('司书正在翻阅第 5 章…'));
     ui.dispose();
 });
+
+test('双向协同: scene.detectedOrder 自动进度跟进、scene.divergence 记录与删楼回滚、ChuyueLoreCodexBridge 与 discussionContext', async () => {
+    const prevLC = globalThis.LoreCodexAPI;
+    const prevBridge = globalThis.ChuyueLoreCodexBridge;
+    const prevDispatch = globalThis.dispatchEvent;
+    let planEvents = 0;
+    globalThis.dispatchEvent = ev => {
+        if (ev?.type === 'chuyue:lorecodex-plan-changed') planEvents++;
+        return true;
+    };
+
+    try {
+        globalThis.LoreCodexAPI = {
+            apiVersion: 2,
+            capabilities: { supportsStructuredTimeline: true, supportsCorpusMeta: true, supportsLoreWindow: true, supportsStrictSpoilerGate: false },
+            getBindingState: () => ({
+                enabled: true, localMode: true, activeCorpusId: 'bidir-book', activeCorpusName: '双向测试书', effectiveMaxOrder: 2, lookaheadSteps: 4,
+            }),
+            listCorpora: async () => [{ id: 'bidir-book', name: '双向测试书', maxOrderAvailable: 10, defaultMaxOrder: 2, orderLabel: '章节进度' }],
+            getCorpusMeta: () => ({ ok: true, corpusId: 'bidir-book', corpusName: '双向测试书', spoilerGate: { order_label: '章节进度' }, glossary: [], aliases: [], graphData: [] }),
+            getPlanningMetadata: async () => ({ corpusName: '双向测试书', temporalGate: { orderLabel: '章节进度', lookaheadAnchors: [] } }),
+            executeBookTool: async (tool, args) => {
+                if (tool === 'lore_get_overview') {
+                    return {
+                        ok: true,
+                        corpusName: '双向测试书',
+                        unlockedArcs: [
+                            { arc_id: 'a1', order: 1, title: '雨巷初遇', description: '开篇' },
+                            { arc_id: 'a2', order: 2, title: '钟楼密约', description: '约定' },
+                        ],
+                        upcomingArcs: [
+                            { arc_id: 'a5', order: 5, title: '北城拍卖', description: '大转折' },
+                            { arc_id: 'a8', order: 8, title: '港湾夜航', description: '远章' },
+                        ],
+                        characters: ['陆川'],
+                    };
+                }
+                if (tool === 'lore_get_window') {
+                    return { ok: true, scenes: [{ node_id: 's5', arc_id: 'a5', arc_title: '北城拍卖', order: 5, title: '拍卖前夜', summary: '暗潮涌动', isFuture: true }] };
+                }
+                if (tool === 'lore_get_character') {
+                    return {
+                        ok: true,
+                        name: args.name,
+                        aliases: ['陆川', '小陆'],
+                        canonProfiles: [{ body: '陆川表面冷静克制，实则一直暗中调查当年失火案的真相。' }],
+                        wikiPages: [{ order: 8, body: '后期在港湾夜航揭露旧案账本。' }],
+                        unlockedAppearances: [{ node_id: 's1', order: 1, title: '雨巷初遇', summary: '初遇' }],
+                        futureAppearances: [{ node_id: 's8', order: 8, title: '港湾夜航', summary: '揭秘' }],
+                    };
+                }
+                return { ok: true, hits: [] };
+            },
+        };
+
+        const chat = [
+            { is_user: true, mes: '我们提前把假账本烧了，直接前往北城拍卖会场。' },
+            { is_user: false, mes: '火光熄灭后，灰烬落满石阶。陆川沉默片刻，转身陪你走进北城拍卖会的侧门。', swipe_id: 0, extra: {} },
+        ];
+        const ctx = {
+            chatId: 'chat-bidir-1',
+            chat,
+            chatMetadata: { integrity: 'int-bidir-1' },
+            characters: [{ name: '陆川', description: '沉稳', personality: '', scenario: '' }],
+            characterId: 0,
+            extensionSettings: {
+                [DEFAULT_SETTINGS_KEY]: {
+                    setupVersion: 1,
+                    headerPreset: nativeHeaderReference('双向测试预设'),
+                    injectionMode: 'system',
+                    targetCount: 6,
+                    triggerProbability: 100,
+                },
+            },
+            getPresetManager: () => ({
+                getCompletionPresetByName: () => ({
+                    prompts: [{ identifier: 'style', role: 'system', content: '克制叙事' }],
+                }),
+            }),
+            saveMetadata() {},
+            setExtensionPrompt() {},
+        };
+
+        const diagnostics = new Diagnostics(() => ctx);
+        let mockReply = {
+            events: [{
+                id: 'ev1',
+                title: '侧门暗号',
+                summary: '门房递来半枚铜牌',
+                content: '侧门执事认出陆川袖口烟灰，压低声音问起旧账。',
+                core: '打探拍卖会内幕',
+                development: '执事试探你们真实来意',
+                closing: '顺利混入二楼包厢',
+                type: 'situation',
+                severity: 'ordinary',
+                weight: 10,
+                duration: 3,
+                danger: false,
+                nodeId: 0,
+                arcId: '',
+                motif: 'foreshadow',
+            }],
+            scene: {
+                time: '傍晚',
+                location: '北城拍卖会侧门',
+                characters: ['陆川'],
+                stage: '潜入',
+                detectedOrder: 5,
+                divergence: '玩家提前烧毁了假账本',
+            },
+        };
+
+        const d = new Director({
+            context: () => ctx,
+            request: async () => JSON.stringify(mockReply),
+            inject() {},
+            persist() {},
+            log() {},
+            rng: () => 0,
+            makeId: (() => { let n = 1; return () => `id_${n++}`; })(),
+            defer: () => {},
+            diagnostics,
+        });
+        d.loadedChat = { owner: chatIdentity(ctx), metadata: ctx.chatMetadata };
+        d.readMainPrompt = async () => '';
+
+        // Bridge mounted & returns null before lorecodexMode enabled
+        assert.equal(globalThis.ChuyueLoreCodexBridge?.apiVersion, 1);
+        assert.equal(globalThis.ChuyueLoreCodexBridge.getActivePlan(ctx), null);
+
+        const s = d.state(ctx);
+        s.enabled = true;
+        s.lorecodexMode = true;
+        s.lorecodexSubMode = 'semi';
+        s.lorecodexLibrarian = false;
+        s.lorecodexAutoCursor = true;
+        const st = d.lorecodex.ensureState(ctx, s);
+        st.corpusId = 'bidir-book';
+        st.corpusName = '双向测试书';
+        st.canonCursorOrder = 2;
+        st.nodeStates.a1 = { status: 'done', order: 1, arcId: 'a1', title: '雨巷初遇', updatedFloor: 0 };
+        st.nodeStates.a2 = { status: 'diverged', order: 2, arcId: 'a2', title: '钟楼密约', updatedFloor: 1, reason: '提前离场' };
+
+        const beforeEvents = planEvents;
+        const ok = await d.lorecodex.prepare({ manual: true, replace: true, draw: true });
+        assert.equal(ok, true, `prepare failed: ${s.error || 'unknown'}`);
+
+        // 1. Auto cursor advance + divergence logging
+        assert.equal(st.canonCursorOrder, 5);
+        assert.equal(st.cursorSource, 'auto_advance');
+        assert.equal(st.divergenceNotes.length, 1);
+        assert.equal(st.divergenceNotes[0].summary, '玩家提前烧毁了假账本');
+        assert.ok(st.divergenceScore >= 5);
+        assert.ok(diagnostics.entries.some(e => e.stage === '典籍进度跟进'));
+        assert.ok(diagnostics.entries.some(e => e.stage === '典籍分支记录'));
+        assert.ok(planEvents > beforeEvents, 'must emit chuyue:lorecodex-plan-changed');
+
+        // 2. ChuyueLoreCodexBridge reflects live state + activeEvent
+        const plan = globalThis.ChuyueLoreCodexBridge.getActivePlan(ctx);
+        assert.equal(plan.active, true);
+        assert.equal(plan.chatId, 'chat-bidir-1');
+        assert.equal(plan.subMode, 'semi');
+        assert.equal(plan.subModeLabel, '半还原');
+        assert.equal(plan.cursorOrder, 5);
+        assert.equal(plan.activeEvent.title, '侧门暗号');
+        assert.equal(plan.activeEvent.stage, 'opening');
+        assert.equal(plan.activeEvent.isInterlude, true);
+        assert.equal(plan.activeEvent.guidance, '打探拍卖会内幕');
+        assert.deepEqual(plan.divergenceNotes, ['玩家提前烧毁了假账本']);
+        assert.equal(plan.completedArcs[0].arcId, 'a1');
+        assert.equal(plan.divergedArcs[0].arcId, 'a2');
+
+        // Ongoing & closing stages
+        s.lorecodexEpisode.turns = 1;
+        assert.equal(globalThis.ChuyueLoreCodexBridge.getActivePlan(ctx).activeEvent.stage, 'ongoing');
+        assert.equal(globalThis.ChuyueLoreCodexBridge.getActivePlan(ctx).activeEvent.guidance, '执事试探你们真实来意');
+        s.lorecodexEpisode.turns = 2;
+        assert.equal(globalThis.ChuyueLoreCodexBridge.getActivePlan(ctx).activeEvent.stage, 'closing');
+        assert.equal(globalThis.ChuyueLoreCodexBridge.getActivePlan(ctx).activeEvent.guidance, '顺利混入二楼包厢');
+
+        // 3. Upgraded discussionContext includes full un-censored character traits, surrounding chapters & activeEvent
+        const discMsg = await d.lorecodex.discussionContext(ctx, s, new AbortController().signal, '');
+        assert.equal(discMsg.role, 'system');
+        assert.ok(discMsg.content.includes('失火案的真相'));
+        assert.ok(discMsg.content.includes('侧门暗号'));
+        assert.ok(discMsg.content.includes('玩家提前烧毁了假账本'));
+        assert.ok(discMsg.content.includes('surroundingChapters'));
+        assert.ok(discMsg.content.includes('北城拍卖'));
+
+        // 4. Dedupe & ignore no-op divergence & reject out-of-range detectedOrder (> maxOrder=10)
+        s.lorecodexEpisode = null;
+        s.pendingEvent = null;
+        mockReply = {
+            ...mockReply,
+            scene: { ...mockReply.scene, detectedOrder: 99, divergence: '玩家提前烧毁了假账本！' },
+        };
+        await d.lorecodex.prepare({ manual: true, replace: true, draw: false });
+        assert.equal(st.canonCursorOrder, 5, 'must not exceed maxCorpusOrder');
+        assert.equal(st.divergenceNotes.length, 1, 'must dedupe normalized duplicate divergence');
+
+        mockReply = { ...mockReply, scene: { ...mockReply.scene, divergence: '无' } };
+        await d.lorecodex.prepare({ manual: true, replace: true, draw: false });
+        assert.equal(st.divergenceNotes.length, 1, 'must ignore no-op divergence placeholder');
+
+        // 5. Delete-floor rollback restores cursorOrder & drops auto-logged divergence note!
+        chat.pop(); // floor 1 deleted -> length is now 1
+        d.lorecodex.reconcileAndRollback(ctx, s, 'delete', 1, {});
+        assert.equal(st.canonCursorOrder, 2, 'rollback must restore pre-advance cursorOrder');
+        assert.equal(st.divergenceNotes.length, 0, 'rollback must remove divergence note from deleted floor');
+        assert.equal(st.divergenceScore, 0, 'rollback must restore divergenceScore');
+
+        // 6. Dispose cleans up own bridge reference
+        d.dispose();
+        assert.equal(globalThis.ChuyueLoreCodexBridge, undefined);
+    } finally {
+        if (prevDispatch === undefined) delete globalThis.dispatchEvent;
+        else globalThis.dispatchEvent = prevDispatch;
+        if (prevLC === undefined) delete globalThis.LoreCodexAPI;
+        else globalThis.LoreCodexAPI = prevLC;
+        if (prevBridge === undefined) delete globalThis.ChuyueLoreCodexBridge;
+        else globalThis.ChuyueLoreCodexBridge = prevBridge;
+    }
+});
+
 
 

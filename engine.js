@@ -651,6 +651,9 @@ export class Director {
         if (activateDoupo) s.doupoChoice = 'on';
         if (!s.enabled) { this.runAbortCleanup?.(); this.runAbortCleanup = null; this.cancelFill(); this.clear(); this.run = null; this.busy = false; }
         this.save(ctx, s);
+        if (lorecodexChanged || lorecodexSubChanged || lorecodexConfigChanged || (s.lorecodexMode && Object.hasOwn(values, 'enabled'))) {
+            this.lorecodex.emitPlanChanged?.();
+        }
         if (lorecodexChanged && s.lorecodexMode) {
             this.lorecodex.maybeAutoSync?.(ctx, s);
         }
@@ -2013,7 +2016,7 @@ export class Director {
             this.changed();
         }
     }
-    dispose() { this.disposed = true; this.runAbortCleanup?.(); this.runAbortCleanup = null; this.discussion?.cancel(); this.cancelFill(); this.clear(); this.run = null; this.mainPromptSnapshots = new WeakMap(); }
+    dispose() { this.disposed = true; this.runAbortCleanup?.(); this.runAbortCleanup = null; this.discussion?.cancel(); this.cancelFill(); this.clear(); this.run = null; this.mainPromptSnapshots = new WeakMap(); this.lorecodex?.unmountBridge?.(); }
 }
 import { activePreset, generatorText, injectionText, normalizePreset, STORY_PRESET, LORECODEX_PRESET } from './presets.js';
 import { crisisRule, removeUnusedCrises, addPlotBrief } from './crises.js';

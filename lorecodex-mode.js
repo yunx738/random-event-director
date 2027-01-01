@@ -16,16 +16,38 @@ import { requestReading, reading } from './story-text.js';
 import { floorMarker, selectedSwipe } from './floor-markers.js';
 
 const SUB_MODES = ['canon', 'semi', 'sandbox'];
+const SUB_MODE_LABELS = Object.freeze({
+    canon: '还原原作',
+    semi: '半还原',
+    sandbox: '沙盒',
+});
 const VALID_NODE_STATUS = new Set(['pending', 'active', 'done', 'diverged', 'skipped', 'blocked_broken']);
 const MAX_DIVERGENCE_NOTES = 24;
 const MAX_CHECKPOINTS = 12;
 const POOL_MAX_TURNS = 5;
+const BRIDGE_GLOBAL_KEY = 'ChuyueLoreCodexBridge';
+const PLAN_CHANGED_EVENT = 'chuyue:lorecodex-plan-changed';
+const NO_OP_DIVERGENCE_RE = /^(无|暂无|没有|无明显改变|无明显变化|无变化|无偏移|未改变|none|n\/a|null|-|—|–)$/i;
 
 const DEFAULT_LOOKAHEAD = Object.freeze({
     canon: 4,
     semi: 5,
     sandbox: 0,
 });
+
+function bridgeHosts() {
+    const out = [];
+    const seen = new Set();
+    const push = h => {
+        if (!h || typeof h !== 'object' || seen.has(h)) return;
+        seen.add(h);
+        out.push(h);
+    };
+    push(globalThis);
+    try { if (typeof window !== 'undefined') push(window); } catch {}
+    try { if (typeof window !== 'undefined' && window.parent && window.parent !== window) push(window.parent); } catch {}
+    return out;
+}
 
 function fnv1a32(value) {
     let h = 2166136261;
@@ -132,6 +154,141 @@ export class LoreCodexMode {
         this._lastTurnDivAddedIds = [];
         this._liveActivity = '';
         this._lastLibrarianSummary = '';
+        this._bridge = {
+            apiVersion: 1,
+            getActivePlan: (overrideCtx = null) => this.getActivePlan(overrideCtx),
+        };
+        this.mountBridge();
+    }
+
+    mountBridge() {
+        for (const h of bridgeHosts()) {
+            try { h[BRIDGE_GLOBAL_KEY] = this._bridge; } catch {}
+        }
+    }
+
+    unmountBridge() {
+        for (const h of bridgeHosts()) {
+            try {
+                if (h[BRIDGE_GLOBAL_KEY] === this._bridge) delete h[BRIDGE_GLOBAL_KEY];
+            } catch {}
+        }
+    }
+
+    emitPlanChanged() {
+        for (const h of bridgeHosts()) {
+            try {
+                if (typeof h.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                    h.dispatchEvent(new CustomEvent(PLAN_CHANGED_EVENT));
+                }
+            } catch {}
+        }
+    }
+
+    getActivePlan(overrideCtx = null) {
+        const ctx = overrideCtx || this.d.context?.();
+        if (!ctx) return null;
+        const rawMetaState = ctx?.chatMetadata?.[KEY];
+        const s = (typeof this.d.viewState === 'function' ? this.d.viewState(ctx) : null)
+            || (rawMetaState && typeof rawMetaState === 'object' ? rawMetaState : null);
+        if (!s || !s.enabled || !s.lorecodexMode) return null;
+
+        const subMode = SUB_MODES.includes(s.lorecodexSubMode) ? s.lorecodexSubMode : 'semi';
+        const rawSt = s.lorecodexState && typeof s.lorecodexState === 'object' && !Array.isArray(s.lorecodexState)
+            ? s.lorecodexState
+            : defaultLoreCodexState(subMode);
+        const corpusId = typeof rawSt.corpusId === 'string' ? rawSt.corpusId : '';
+        const corpusName = typeof rawSt.corpusName === 'string' ? rawSt.corpusName : '';
+        const cursorOrder = rawSt.canonCursorOrder === null || rawSt.canonCursorOrder === undefined
+            ? null
+            : (Number.isFinite(Number(rawSt.canonCursorOrder)) ? Number(rawSt.canonCursorOrder) : null);
+        const orderLabel = typeof rawSt.orderLabel === 'string' && rawSt.orderLabel ? rawSt.orderLabel : '章节进度';
+        const phase = normalizePhase(rawSt.phase);
+        const chapters = this._cachedChapters.get(corpusId) || [];
+        const currentArcTitle = (rawSt.approachingArcId && this._cachedArcTitles.get(rawSt.approachingArcId))
+            || (rawSt.lastCanonArcId && this._cachedArcTitles.get(rawSt.lastCanonArcId))
+            || chapters.find(c => c.order === cursorOrder)?.title
+            || '';
+        const cal = calibrateScale(null, subMode, phase, s.lorecodexInterludePace || 'balanced');
+        const anchorA = rawSt.lastCanonArcId ? { arcId: rawSt.lastCanonArcId, order: rawSt.lastCanonOrder ?? null } : null;
+        const anchorB = rawSt.approachingArcId ? { arcId: rawSt.approachingArcId, title: this._cachedArcTitles.get(rawSt.approachingArcId) || '' } : null;
+        const phaseInfo = detectNarrativePhase({
+            subMode,
+            cursor: cursorOrder,
+            anchorA,
+            anchorB,
+            interludeTurns: Number(rawSt.interludeTurns) || 0,
+            targetGapTurns: cal?.targetGapTurns || 5,
+            unlockCache: rawSt.unlockCache || null,
+            activeEpisode: s.lorecodexEpisode || null,
+        });
+
+        const ep = s.lorecodexEpisode && typeof s.lorecodexEpisode === 'object' ? s.lorecodexEpisode : null;
+        const pendingEv = !ep && s.pendingEvent?.event && typeof s.pendingEvent.event === 'object' ? s.pendingEvent.event : null;
+        const activeEpOrPending = ep || pendingEv;
+        let activeEvent = null;
+        if (activeEpOrPending) {
+            const ev = ep ? (ep.event || {}) : pendingEv;
+            const turns = ep ? Math.max(0, Number(ep.turns) || 0) : 0;
+            const duration = ep ? Math.max(1, Number(ep.duration) || 1) : Math.max(1, Number(ev.duration) || 1);
+            const due = ep ? (turns + 1 >= duration) : false;
+            const nodeId = Number(ev.nodeId) || 0;
+            const ref = ev.canonRef && typeof ev.canonRef === 'object' ? ev.canonRef : null;
+            const refOrder = ref?.order !== undefined && ref?.order !== null && Number.isFinite(Number(ref.order))
+                ? Number(ref.order)
+                : null;
+            activeEvent = {
+                id: String(ep?.id || ev.id || ''),
+                title: String(ev.title || ''),
+                summary: String(ev.summary || ev.content || ''),
+                core: String(ev.core || ''),
+                guidance: String(
+                    due
+                        ? (ev.closing || ev.core || ev.summary || ev.content || '')
+                        : (turns > 0
+                            ? (ev.development || ev.core || ev.summary || ev.content || '')
+                            : (ev.core || ev.summary || ev.content || ''))
+                ),
+                stage: turns === 0 ? 'opening' : (due ? 'closing' : 'ongoing'),
+                turns,
+                duration,
+                isInterlude: !(nodeId > 0),
+                arcId: String(ref?.arcId || ev.arcId || ''),
+                order: refOrder,
+            };
+        }
+
+        const nodeStates = rawSt.nodeStates && typeof rawSt.nodeStates === 'object' ? rawSt.nodeStates : {};
+        const nodeValues = Object.values(nodeStates).filter(n => n && typeof n === 'object');
+        const divergenceNotes = Array.isArray(rawSt.divergenceNotes)
+            ? rawSt.divergenceNotes.filter(n => n && n.summary).slice(-6).map(n => String(n.summary))
+            : [];
+
+        return {
+            active: true,
+            chatId: String(ctx?.chatId || ''),
+            owner: String(s.owner || ''),
+            corpusId,
+            corpusName,
+            subMode,
+            subModeLabel: SUB_MODE_LABELS[subMode] || subMode,
+            phase,
+            phaseLabel: phaseLabel(phase, phaseInfo?.subTag),
+            cursorOrder,
+            baselineOrder: s.lorecodexBaselineOrder ?? null,
+            orderLabel,
+            currentArcTitle,
+            activeEvent,
+            divergenceNotes,
+            completedArcs: nodeValues
+                .filter(n => n.status === 'done')
+                .slice(-8)
+                .map(n => ({ arcId: n.arcId || '', order: n.order ?? null, title: n.title || '' })),
+            divergedArcs: nodeValues
+                .filter(n => n.status === 'diverged' || n.status === 'blocked_broken')
+                .slice(-8)
+                .map(n => ({ arcId: n.arcId || '', order: n.order ?? null, title: n.title || '', reason: n.reason || '' })),
+        };
     }
 
     ensureState(ctx, s) {
@@ -463,6 +620,7 @@ export class LoreCodexMode {
         this.invalidatePool(targetState);
         d.invalidatePool(targetState);
         d.save(targetCtx, targetState);
+        this.emitPlanChanged();
         return true;
     }
 
@@ -498,6 +656,7 @@ export class LoreCodexMode {
         this.invalidatePool(targetState);
         d.invalidatePool(targetState);
         d.save(targetCtx, targetState);
+        this.emitPlanChanged();
         return true;
     }
 
@@ -557,6 +716,7 @@ export class LoreCodexMode {
         d.invalidatePool(targetState);
         d.cancelFill();
         d.save(targetCtx, targetState);
+        this.emitPlanChanged();
         return true;
     }
 
@@ -729,27 +889,49 @@ export class LoreCodexMode {
             const recentText = reading(ctx, s).recent.map(m => m.text).join('\n');
             bundle = await this.sample(ctx, s, { recentContext: recentText, mainPromptText, signal });
         } catch { bundle = null; }
+        const plan = this.getActivePlan(ctx);
+        const allChapters = Array.isArray(bundle?.chapters) ? bundle.chapters : (this._cachedChapters.get(st.corpusId) || []);
+        const cursor = st.canonCursorOrder;
+        const nearbyChapters = cursor !== null
+            ? allChapters.filter(ch => ch.order !== null && ch.order >= cursor - 2 && ch.order <= cursor + 5).slice(0, 8)
+            : allChapters.slice(0, 8);
         const snap = {
             mode: 'lorecodex',
             subMode: s.lorecodexSubMode || 'semi',
+            subModeLabel: SUB_MODE_LABELS[s.lorecodexSubMode || 'semi'] || '半还原',
             phase: st.phase,
-            cursorOrder: st.canonCursorOrder,
+            cursorOrder: cursor,
+            baselineOrder: s.lorecodexBaselineOrder ?? null,
             orderLabel: st.orderLabel,
-            lastCanonArc: bundle?.pastBucket?.lastCompletedArc?.title || this._cachedArcTitles.get(st.lastCanonArcId) || '',
-            upcomingAnchors: (bundle?.futureBucket?.lookaheadAnchors || []).slice(0, 4).map(a => ({
-                order: a.order, title: a.title, hint: a.preconditionHint || '',
+            lastCanonArc: bundle?.pastBucket?.lastCompletedArc
+                ? { order: bundle.pastBucket.lastCompletedArc.order, title: bundle.pastBucket.lastCompletedArc.title, summary: bundle.pastBucket.lastCompletedArc.summary }
+                : (this._cachedArcTitles.get(st.lastCanonArcId) || ''),
+            activeEvent: plan?.activeEvent || null,
+            surroundingChapters: nearbyChapters.map(ch => ({ order: ch.order, title: ch.title, arcId: ch.arcId })),
+            upcomingAnchors: (bundle?.futureBucket?.lookaheadAnchors || []).slice(0, 5).map(a => ({
+                order: a.order,
+                title: a.title,
+                summary: a.summary || '',
+                characters: a.characters || [],
+                keyItems: a.keyItems || [],
             })),
-            presentCharacters: (bundle?.castAndWorldBucket?.characters || bundle?.castBucket?.characters || []).slice(0, 5).map(c => c.name),
-            divergenceNotes: st.divergenceNotes.slice(-6).map(n => n.summary),
+            presentCharacters: (bundle?.castAndWorldBucket?.characters || bundle?.castBucket?.characters || []).slice(0, 5).map(c => ({
+                name: c.name,
+                aliases: c.aliases || [c.name],
+                traits: String(c.summaryBody || '').slice(0, 600),
+            })),
+            divergenceNotes: st.divergenceNotes.slice(-8).map(n => n.summary),
+            completedArcs: plan?.completedArcs || [],
+            divergedArcs: plan?.divergedArcs || [],
             note: s.lorecodexSubMode === 'canon'
-                ? '当前为还原原作模式；若构想会改变后续原典关键前提，请温和提醒用户可切换半还原。'
+                ? '当前为还原原作模式；若构想会改变后续原典关键前提，可提醒用户是否切换半还原。'
                 : s.lorecodexSubMode === 'semi'
-                    ? '当前为半还原模式；允许蝴蝶效应，但请对照未来锚点权衡连锁影响。'
-                    : '当前为沙盒模式；以起跑线为历史切片，后续走向完全自由。',
+                    ? '当前为半还原模式；允许蝴蝶效应，可对照前后章节脉络权衡连锁影响。'
+                    : '当前为沙盒模式；以起跑线为历史切片，后续走向完全自由，原著人物设定供参考。',
         };
         return {
             role: 'system',
-            content: '【典籍模式双向窗口快照（仅供构想参考，勿直接向玩家剧透）】\n' + JSON.stringify(snap).slice(0, 2400),
+            content: '【典籍模式上下文（供讨论接下来剧情安排参考；本局正文优先于原著资料）】\n' + JSON.stringify(snap).slice(0, 4800),
         };
     }
 
@@ -775,7 +957,7 @@ export class LoreCodexMode {
         if ((s.lorecodexPoolGuideId || null) !== (s.discussion.guide?.id || null)) replace = true;
         const shouldSelect = draw && (!s.lorecodexEpisode || reroll);
         if (!replace && !this.isPoolExpired(ctx, s) && s.eventPool.length) {
-            d.trace('典籍事件池复用', 'info', '双向窗口与账本指纹未变，继续使用现有候选。', { count: s.eventPool.length }, s.owner, '');
+            d.trace('典籍事件池复用', 'info', '双向窗口与记录指纹未变，继续使用现有候选。', { count: s.eventPool.length }, s.owner, '');
             return !shouldSelect || this.select(ctx, s, reroll);
         }
 
@@ -951,7 +1133,6 @@ export class LoreCodexMode {
                             candidates: unlockCandidates,
                             recentNarrative: recentText.slice(-3000),
                             playerMessages: playerMsgs,
-                            futureInvariants: bundle?.futureBucket?.futureInvariants || [],
                         });
                         const rawUnlock = await send(unlockMsgs, 'lorecodexUnlock');
                         if (!this.current(ctx, s, epoch, controller.signal)) return false;
@@ -1088,6 +1269,103 @@ export class LoreCodexMode {
                 stage: sceneText(scene.stage),
                 characters: Array.isArray(scene.characters) ? scene.characters.map(sceneText).filter(Boolean).join('、') : sceneText(scene.characters),
             } : null;
+
+            // Zero-extra-LLM auto cursor advance & butterfly divergence tracking from parsed.scene
+            let planStateChanged = false;
+            if (scene && typeof scene === 'object' && subMode !== 'sandbox') {
+                const prevCursor = st.canonCursorOrder;
+                const prevSource = st.cursorSource;
+                const prevPhase = st.phase;
+                const prevScore = st.divergenceScore || 0;
+                const maxOrder = this._cachedMaxOrder.get(st.corpusId) ?? bundle?.corpus?.maxCorpusOrder ?? null;
+                const noteFloor = Math.max(0, (ctx.chat?.length || 1) - 1);
+                let autoAdvanced = false;
+                let addedDivId = '';
+
+                if (s.lorecodexAutoCursor !== false && Number.isInteger(scene.detectedOrder) && scene.detectedOrder >= 0) {
+                    const nextOrder = scene.detectedOrder;
+                    const withinMax = maxOrder === null || nextOrder <= maxOrder;
+                    if (withinMax && (st.canonCursorOrder === null || nextOrder > st.canonCursorOrder)) {
+                        st.canonCursorOrder = nextOrder;
+                        st.cursorSource = 'auto_advance';
+                        this.updatePhase(ctx, s, bundle);
+                        autoAdvanced = true;
+                        planStateChanged = true;
+                        d.trace(
+                            '典籍进度跟进',
+                            'info',
+                            `已根据近期正文自动跟进至第 ${nextOrder} 章（原${prevCursor !== null ? `第 ${prevCursor} 章` : '未定位'}）。`,
+                            { from: prevCursor, to: nextOrder, maxOrder },
+                            s.owner,
+                            '',
+                        );
+                    }
+                }
+
+                const rawDiv = sceneText(scene.divergence).replace(/\s+/g, ' ').slice(0, 80);
+                if (rawDiv && rawDiv.length >= 2 && !NO_OP_DIVERGENCE_RE.test(rawDiv)) {
+                    const normDiv = rawDiv.toLowerCase().replace(/[，。！？、；：,.!?;:\s]/g, '');
+                    const isDup = st.divergenceNotes.some(n =>
+                        String(n?.summary || '').toLowerCase().replace(/[，。！？、；：,.!?;:\s]/g, '') === normDiv
+                    );
+                    if (!isDup) {
+                        addedDivId = `div_${typeof d.makeId === 'function' ? d.makeId() : fnv1a32(`${rawDiv}|${noteFloor}|${st.divergenceNotes.length}`)}`;
+                        st.divergenceNotes.push({
+                            id: addedDivId,
+                            floor: noteFloor,
+                            order: st.canonCursorOrder,
+                            ...(st.approachingArcId ? { arcId: st.approachingArcId } : {}),
+                            impact: 'minor',
+                            summary: rawDiv,
+                        });
+                        if (st.divergenceNotes.length > MAX_DIVERGENCE_NOTES) {
+                            st.divergenceNotes = st.divergenceNotes.slice(-MAX_DIVERGENCE_NOTES);
+                        }
+                        st.divergenceScore = Math.min(100, (st.divergenceScore || 0) + 5);
+                        planStateChanged = true;
+                        d.trace(
+                            '典籍分支记录',
+                            'info',
+                            `已自动记录蝴蝶偏移：${rawDiv}`,
+                            { id: addedDivId, floor: noteFloor, score: st.divergenceScore },
+                            s.owner,
+                            '',
+                        );
+                    }
+                }
+
+                if (autoAdvanced || addedDivId) {
+                    const existingCpIdx = st.floorCheckpoints.findLastIndex(c => c.floor === noteFloor);
+                    if (existingCpIdx >= 0) {
+                        const cp = st.floorCheckpoints[existingCpIdx];
+                        if (addedDivId) {
+                            cp.divAddedIds = Array.isArray(cp.divAddedIds) ? [...cp.divAddedIds, addedDivId] : [addedDivId];
+                        }
+                    } else {
+                        const cpMsg = ctx.chat?.[noteFloor];
+                        st.floorCheckpoints.push({
+                            floor: noteFloor,
+                            key: cpMsg?.extra?.[KEY]?.cycleKey || '',
+                            swipe: cpMsg?.swipe_id ?? 0,
+                            canonCursorOrder: prevCursor,
+                            cursorSource: prevSource,
+                            phase: prevPhase,
+                            interludeTurns: st.interludeTurns,
+                            turnsSinceLastEvent: st.turnsSinceLastEvent,
+                            divergenceScore: prevScore,
+                            lastCanonArcId: st.lastCanonArcId,
+                            lastCanonOrder: st.lastCanonOrder,
+                            approachingArcId: st.approachingArcId,
+                            nodeDeltas: [],
+                            divAddedIds: addedDivId ? [addedDivId] : [],
+                        });
+                        if (st.floorCheckpoints.length > MAX_CHECKPOINTS) {
+                            st.floorCheckpoints = st.floorCheckpoints.slice(-MAX_CHECKPOINTS);
+                        }
+                    }
+                }
+            }
+
             s.eventPool = accepted;
             s.poolGenerated = true;
             s.eventPoolGenerationTurn = ctx.chat.length;
@@ -1101,6 +1379,7 @@ export class LoreCodexMode {
                 count: accepted.length, phase: st.phase, subMode, cursor: st.canonCursorOrder,
                 fallbacksUsed: bundle?.meta?.fallbacksUsed || [],
             }, s.owner, '');
+            if (planStateChanged) this.emitPlanChanged();
             if (shouldSelect) return this.select(ctx, s, reroll);
             d.save(ctx, s);
             return true;
@@ -1197,6 +1476,7 @@ export class LoreCodexMode {
             s.refillStopped = false; s.generationFailure = null; s.error = '';
             d.trace('卷间即时就绪', 'success', '已抽取一个卷间微火花（不推进原典游标）。', { eventId: event.id }, s.owner, '');
             d.save(ctx, s);
+            this.emitPlanChanged();
             return true;
         } catch (e) {
             if (d.discardObsolete(e, controller.signal, task.kind, s.owner)) return false;
@@ -1254,6 +1534,7 @@ export class LoreCodexMode {
             injection: this.injection(event, s, ctx),
         };
         this.d.save(ctx, s);
+        this.emitPlanChanged();
         return true;
     }
 
@@ -1294,6 +1575,7 @@ export class LoreCodexMode {
         s.refillAttempt = null; s.refillStopped = false; s.generationFailure = null; s.error = '';
         this.d.trace('典籍剧情结束', 'info', reason, {}, s.owner, '');
         this.d.save(ctx, s);
+        this.emitPlanChanged();
     }
 
     // --- Three-layer rollback primitives (07 §3.1) ---
@@ -1455,6 +1737,7 @@ export class LoreCodexMode {
         st.unlockCache = null;
         this.updatePhase(ctx, s);
         this.invalidatePool(s);
+        this.emitPlanChanged();
     }
 
     onBlankTurnCompleted(ctx, s, message, floor, key) {
@@ -1635,7 +1918,10 @@ export class LoreCodexMode {
         st.divergenceNotes = st.divergenceNotes.filter(n => n.floor < newLength);
         st.lastLibrarianFloor = Math.min(st.lastLibrarianFloor, newLength - 1);
         st.unlockCache = null;
-        if (rolledBack) this.invalidatePool(s);
+        if (rolledBack) {
+            this.invalidatePool(s);
+            this.emitPlanChanged();
+        }
 
         // Rebuild history authoritatively from surviving message extras.
         this.rebuildHistory(ctx, s);

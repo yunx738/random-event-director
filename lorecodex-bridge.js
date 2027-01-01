@@ -388,7 +388,6 @@ function emptyBundle({ tier = 'none', subMode = 'semi', reason = '', fallbacksUs
             worldLoreHits: [],
         },
         futureBucket: {
-            onionLockMode: subMode === 'canon' ? 'full' : subMode === 'semi' ? 'half' : 'off',
             lookaheadAnchors: [],
             upcomingScenes: [],
             futureAppearances: [],
@@ -630,7 +629,6 @@ export async function sampleWindow({
     const fromOrder = M !== null ? Math.max(0, M - 2) : 0;
     const toOrder = (M !== null && !isSandbox) ? M + lookaheadSteps : null;
     const baseOpts = { corpusId, maxOrder: M, lookaheadSteps, ctx };
-    const strictOpts = { ...baseOpts, strictSpoilerGate: true };
 
     // Step 1: parallel metadata + overview + optional getCorpusMeta
     const [planMetaRaw, overviewRaw, corpusMetaRaw] = await Promise.all([
@@ -702,7 +700,7 @@ export async function sampleWindow({
             () => api.executeBookTool(
                 'lore_get_window',
                 { fromOrder, toOrder: windowToOrder, includeScenes: true, includeFutureExcerpts: true, maxExcerptChars: 360 },
-                strictOpts,
+                baseOpts,
             ),
             TOOL_TIMEOUT_MS,
             signal,
@@ -740,18 +738,18 @@ export async function sampleWindow({
 
     const [arcScenesResList, charResList, grepPastRaw, grepLoreRaw] = await Promise.all([
         Promise.all(fallbackArcTargets.map(a =>
-            safeCall(() => api.executeBookTool('lore_get_arc_scenes', { arc_id: a.arc_id }, strictOpts), TOOL_TIMEOUT_MS, signal)
+            safeCall(() => api.executeBookTool('lore_get_arc_scenes', { arc_id: a.arc_id }, baseOpts), TOOL_TIMEOUT_MS, signal)
                 .then(res => ({ arc: a, res: safeObj(res) }))
         )),
         Promise.all(activeChars.map(name =>
-            safeCall(() => api.executeBookTool('lore_get_character', { name }, strictOpts), TOOL_TIMEOUT_MS, signal)
+            safeCall(() => api.executeBookTool('lore_get_character', { name }, baseOpts), TOOL_TIMEOUT_MS, signal)
                 .then(res => ({ name, res: safeObj(res) }))
         )),
         anchorQuery
-            ? safeCall(() => api.executeBookTool('lore_grep', { query: anchorQuery, limit: 12 }, strictOpts), TOOL_TIMEOUT_MS, signal)
+            ? safeCall(() => api.executeBookTool('lore_grep', { query: anchorQuery, limit: 12 }, baseOpts), TOOL_TIMEOUT_MS, signal)
             : null,
         (loreQuery && loreQuery !== anchorQuery)
-            ? safeCall(() => api.executeBookTool('lore_grep', { query: loreQuery, limit: 8 }, strictOpts), TOOL_TIMEOUT_MS, signal)
+            ? safeCall(() => api.executeBookTool('lore_grep', { query: loreQuery, limit: 8 }, baseOpts), TOOL_TIMEOUT_MS, signal)
             : null,
     ]);
     if (signal?.aborted) {
@@ -798,10 +796,8 @@ export async function sampleWindow({
     const remoteReadCandidates = [];
     if (!isLocalMode) {
         for (const h of grepPastHits) {
-            const ord = numOrNull(h?.order);
-            const isFuture = h?.isFuture === true || (M !== null && ord !== null && ord > M);
             const excerpt = stripOracleTags(h?.excerpt || '');
-            if (!isFuture && h?.node_id && excerpt.length < 16 && remoteReadCount < MAX_REMOTE_SCENE_FALLBACKS) {
+            if (h?.node_id && excerpt.length < 16 && remoteReadCount < MAX_REMOTE_SCENE_FALLBACKS) {
                 remoteReadCandidates.push(h);
                 remoteReadCount++;
             }
@@ -811,7 +807,7 @@ export async function sampleWindow({
     if (remoteReadCandidates.length) {
         fallbacksUsed.push('remote_scene_fallback');
         const reads = await Promise.all(remoteReadCandidates.map(h =>
-            safeCall(() => api.executeBookTool('lore_read_scene', { node_id: h.node_id, maxChars: 1800 }, strictOpts), TOOL_TIMEOUT_MS, signal)
+            safeCall(() => api.executeBookTool('lore_read_scene', { node_id: h.node_id, maxChars: 1800 }, baseOpts), TOOL_TIMEOUT_MS, signal)
                 .then(r => ({ nodeId: safeStr(h.node_id), res: safeObj(r) }))
         ));
         for (const { nodeId, res } of reads) {
@@ -862,15 +858,14 @@ export async function sampleWindow({
     const worldLoreHits = [
         ...grepLoreHits.filter(Boolean).slice(0, 6).map(h => {
             const ord = numOrNull(h?.order);
-            const isFuture = h?.isFuture === true || (M !== null && ord !== null && ord > M);
-            if (isFuture) return null; // Never leak future hits into pastBucket.worldLoreHits!
             return {
                 nodeId: safeStr(h.node_id),
                 arcTitle: safeStr(h.arc_title),
+                order: ord,
                 title: safeStr(h.title),
                 excerpt: stripOracleTags(h.excerpt || '').slice(0, 260),
             };
-        }).filter(Boolean),
+        }),
         ...loreArcs.slice(0, 4).map(a => ({
             nodeId: safeStr(a.arc_id),
             arcTitle: safeStr(a.title || a.arc_id),
@@ -879,7 +874,7 @@ export async function sampleWindow({
         })),
     ].slice(0, 8);
 
-    // Process characters with strict past vs future cognitive isolation!
+    // Process characters with full canonProfiles & wikiPages intact (ordered chronologically with order labels).
     const futureAppearancesHorizon = [];
     const characters = [];
     let anyMissingProfile = false;
@@ -888,10 +883,7 @@ export async function sampleWindow({
         const charName = safeStr(res.name || name);
         const aliases = [...new Set([charName, ...safeArr(res.aliases).map(safeStr).filter(Boolean)])];
         const unlockedApps = safeArr(res.unlockedAppearances)
-            .filter(ap => {
-                const ord = numOrNull(ap?.order);
-                return ap && ap.isFuture !== true && !(M !== null && ord !== null && ord > M);
-            })
+            .filter(ap => ap && typeof ap === 'object')
             .slice(0, 8)
             .map(ap => ({
                 nodeId: safeStr(ap.node_id),
@@ -900,7 +892,6 @@ export async function sampleWindow({
                 summary: safeStr(ap.summary).slice(0, 120),
             }));
 
-        // Future appearances: NEVER mix into character's current summaryBody; expose separately for the director!
         const rawFutureApps = safeArr(res.futureAppearances).filter(ap => ap && typeof ap === 'object');
         const charFutureApps = isSandbox ? [] : rawFutureApps.slice(0, 8).map(ap => ({
             name: charName,
@@ -915,27 +906,24 @@ export async function sampleWindow({
             futureAppearancesHorizon.push(fa);
         }
 
-        // Current cognition body: strip future wikiPages; if backend lacked strictSpoilerGate, annotate & filter safely
+        // Preserve complete canonProfiles and wikiPages without stripping later chapters.
         const canonProfs = safeArr(res.canonProfiles);
-        const safeWikiPages = safeArr(res.wikiPages).filter(pg => {
-            const ord = numOrNull(pg?.order);
-            return pg && pg.isFuture !== true && !(M !== null && ord !== null && ord > M);
-        });
+        const allWikiPages = safeArr(res.wikiPages).filter(pg => pg && typeof pg === 'object');
         let profileSource = 'canon_profile';
         let summaryBody = '';
         if (canonProfs.length) {
-            summaryBody = stripOracleTags(canonProfs.map(p => safeStr(p?.body)).filter(Boolean).join('\n')).slice(0, 600);
-        } else if (safeWikiPages.length) {
+            summaryBody = stripOracleTags(canonProfs.map(p => safeStr(p?.body)).filter(Boolean).join('\n')).slice(0, 1200);
+        } else if (allWikiPages.length) {
             profileSource = 'wiki_page';
-            summaryBody = stripOracleTags(safeWikiPages.map(p => safeStr(p?.body)).filter(Boolean).join('\n')).slice(0, 600);
+            summaryBody = stripOracleTags(allWikiPages.map(p => safeStr(p?.body)).filter(Boolean).join('\n')).slice(0, 1200);
             anyMissingProfile = true;
         } else {
             profileSource = 'appearances_fallback';
             anyMissingProfile = true;
-            const appText = unlockedApps.slice(0, 6)
+            const appText = [...unlockedApps, ...charFutureApps].slice(0, 8)
                 .map(a => `${a.order !== null ? `[${orderLabel} ${a.order}] ` : ''}${a.title}${a.summary ? '：' + a.summary : ''}`)
                 .join('；');
-            summaryBody = appText.slice(0, 600);
+            summaryBody = appText.slice(0, 800);
         }
 
         characters.push({
@@ -996,35 +984,10 @@ export async function sampleWindow({
             keyItems: safeArr(sc.key_items).map(safeStr).filter(Boolean).slice(0, 6),
             toneTags: safeArr(sc.tone_tags).length ? safeArr(sc.tone_tags) : classifyToneFallback(title, summary),
             directorBrief: buildCompactBrief(sc),
-            forDirectorOnly: true,
         };
     });
 
     const futureInvariants = [];
-    if (!isSandbox) {
-        for (const ch of characters) {
-            if (ch.hasFutureArcs) {
-                futureInvariants.push(`存活与后续交集保护：${ch.name} 在后续篇章仍有出场，当前空档请保持其存活及合理动机延续，且勿让其提前知晓未来事件。`);
-            }
-        }
-        const keyItemsSet = new Set();
-        for (const a of lookaheadAnchors) {
-            for (const item of a.keyItems) keyItemsSet.add(item);
-        }
-        if (keyItemsSet.size) {
-            futureInvariants.push(`后续关键物件提示：${[...keyItemsSet].slice(0, 8).join('、')}（可铺垫流转风声，勿提前损毁或提前兑现高潮）。`);
-        }
-        const futureOnlyChars = new Set();
-        const presentNames = new Set(characters.map(c => c.name));
-        for (const a of lookaheadAnchors) {
-            for (const cname of a.characters) {
-                if (!presentNames.has(cname)) futureOnlyChars.add(cname);
-            }
-        }
-        if (futureOnlyChars.size && subMode === 'canon') {
-            futureInvariants.push(`未正式登场边界参考：${[...futureOnlyChars].slice(0, 8).join('、')}（如需铺垫请仅以传闻/筹备出现，勿提前抢跑主线）。`);
-        }
-    }
 
     const firstFutureOrd = lookaheadAnchors[0]?.order ?? null;
     const lastPastOrd = lastCompletedArc?.order ?? M;
@@ -1060,7 +1023,6 @@ export async function sampleWindow({
             worldLoreHits,
         },
         futureBucket: {
-            onionLockMode: subMode === 'canon' ? 'full' : subMode === 'semi' ? 'half' : 'off',
             lookaheadAnchors,
             upcomingScenes,
             futureAppearances: futureAppearancesHorizon.slice(0, 16),
@@ -1230,9 +1192,12 @@ export function mergeLibrarianIntoBundle(bundle, libResponse, {
             const rawText = stripOracleTags(sc.text || sc.prose || sc.excerpt || '');
             if (!rawText) continue;
             const isFuture = sc.isFuture === true || (resolvedCursor !== null && ord !== null && ord > resolvedCursor);
+            const rawTag = safeStr(sc.timelineTag);
+            const coordHint = rawTag || (ord !== null && resolvedCursor !== null
+                ? (ord > resolvedCursor ? `第${ord}章（当前锚点后）` : `第${ord}章（当前锚点前）`)
+                : (ord !== null ? `第${ord}章` : ''));
 
             if (isFuture) {
-                if (isSandbox) continue; // Filter out future main-plot spoilers in sandbox mode.
                 if (futureScenes.length >= 4) continue;
                 futureScenes.push({
                     nodeId,
@@ -1240,9 +1205,8 @@ export function mergeLibrarianIntoBundle(bundle, libResponse, {
                     arcTitle: safeStr(sc.arc_title || sc.arcTitle),
                     order: ord,
                     title,
-                    timelineTag: safeStr(sc.timelineTag),
+                    timelineTag: coordHint,
                     excerpt: rawText.slice(0, 900),
-                    forDirectorOnly: true,
                 });
             } else {
                 if (pastScenes.length >= 4) continue;
@@ -1256,7 +1220,7 @@ export function mergeLibrarianIntoBundle(bundle, libResponse, {
                     arcTitle: safeStr(sc.arc_title || sc.arcTitle),
                     order: ord,
                     title,
-                    timelineTag: safeStr(sc.timelineTag),
+                    timelineTag: coordHint,
                     excerpt: rawText.slice(0, 900),
                 });
             }
@@ -1269,7 +1233,6 @@ export function mergeLibrarianIntoBundle(bundle, libResponse, {
             const ord = numOrNull(ol.order);
             const text = stripOracleTags(ol.outline_text || ol.description || ol.text || '').slice(0, 420);
             if (!text) continue;
-            if (isSandbox && resolvedCursor !== null && ord !== null && ord > resolvedCursor) continue;
             const key = arcId || `${title}|${ord ?? ''}`;
             if (seenOutlines.has(key) || outlines.length >= 6) continue;
             seenOutlines.add(key);
