@@ -108,6 +108,9 @@ function normalizeStatusView(raw, s) {
         cursorOrder: Number.isFinite(raw.cursorOrder) ? raw.cursorOrder : (s?.lorecodexState?.canonCursorOrder ?? null),
         activeEpisode: Boolean(raw.activeEpisode || s?.lorecodexEpisode),
         baselineMode: safeText(raw.baselineMode),
+        liveActivity: safeText(raw.liveActivity),
+        librarianStatus: safeText(raw.librarianStatus),
+        librarianEnabled: raw.librarianEnabled !== undefined ? raw.librarianEnabled !== false : (s?.lorecodexLibrarian !== false),
     };
 }
 
@@ -155,6 +158,10 @@ export function mountLorecodexUI(host, director, context) {
           </label>
           <p class="red-generation-note">起跑点之前视作既定历史，之后不再受原作主线约束。</p>
         </div>
+      </div>
+      <div class="red-setting-row">
+        <label><input type="checkbox" data-setting="lorecodexLibrarian"> 启用司书深度检索</label>
+        ${settingHelp('司书深度检索', '<p>每次准备候选事件池时，请书库司书翻阅原著定位相关原文、章纲与人物细节。若检索耗时较长，可随时取消或关闭此项改用快速本地采样。</p>')}
       </div>
       <div class="red-setting-row">
         <label><input type="checkbox" data-setting="lorecodexManual"> 取消自动投掷</label>
@@ -303,6 +310,8 @@ export function mountLorecodexUI(host, director, context) {
             const notes = [phaseTip];
             if (view.divergenceCount > 0) notes.push(`本局已偏移 ${view.divergenceCount} 处`);
             if (view.hasEmbeddedWB) notes.push('主参考外置书库，世界书仅补缺');
+            if (view.liveActivity) notes.push(view.liveActivity);
+            else if (view.librarianStatus) notes.push(view.librarianStatus);
             phaseNote.textContent = notes.join(' · ');
             phaseNote.hidden = false;
             if (syncBtn) syncBtn.textContent = '刷新书库状态';

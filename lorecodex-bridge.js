@@ -2,7 +2,7 @@
 // Zero DOM, zero UI, zero LLM business rules.
 
 const TOOL_TIMEOUT_MS = 2500;
-const LIBRARIAN_TIMEOUT_MS = 8000;
+export const LIBRARIAN_TIMEOUT_MS = 600000;
 const DEDUPE_MIN_LEN = 24;
 const MAX_ACTIVE_CHARS = 4;
 const MAX_FUTURE_ANCHORS = 5;
@@ -1087,12 +1087,233 @@ export async function sampleWindow({
     return dedupeCrossSource(bundle, mainPromptText);
 }
 
+export function buildLibrarianQueries({
+    subMode = 'semi',
+    bundle = null,
+    recentText = '',
+    sceneInfo = null,
+} = {}) {
+    const mode = ['canon', 'semi', 'sandbox'].includes(subMode) ? subMode : 'semi';
+    const b = safeObj(bundle);
+    const cast = safeObj(b.castAndWorldBucket || b.castBucket);
+    const scene = safeObj(sceneInfo);
+
+    const charNames = [];
+    const seenChars = new Set();
+    const pushChar = raw => {
+        const n = safeStr(raw);
+        if (!n || seenChars.has(n) || charNames.length >= 4) return;
+        seenChars.add(n);
+        charNames.push(n);
+    };
+    if (typeof scene.characters === 'string') {
+        for (const part of scene.characters.split(/[、,，/｜|\s]+/)) pushChar(part);
+    } else {
+        for (const c of safeArr(scene.characters)) pushChar(c);
+    }
+    for (const c of safeArr(cast.characters)) pushChar(typeof c === 'string' ? c : c?.name);
+
+    const location = safeStr(scene.location || scene.stage);
+    const topicClean = stripOracleTags(String(recentText || ''))
+        .replace(/\s+/g, ' ')
+        .trim();
+    const topicSnippet = topicClean.length > 96 ? topicClean.slice(-96) : topicClean;
+
+    const queries = [];
+    if (mode === 'sandbox') {
+        const q1Parts = [
+            `围绕${charNames.length ? charNames.join('、') : '当前在场人物'}`,
+            location ? `在「${location}」` : '',
+            topicSnippet ? `（近期语境：${topicSnippet}）` : '',
+            '，查找原著中的人物相处细节、性格习惯、说话口吻反差与关系渊源。',
+        ];
+        queries.push(q1Parts.filter(Boolean).join(''));
+
+        const corpusName = safeStr(b.corpus?.name);
+        const glossaryTerms = safeArr(cast.glossary)
+            .map(g => (typeof g === 'string' ? safeStr(g) : safeStr(g?.term || g?.name || g?.title)))
+            .filter(Boolean)
+            .slice(0, 4);
+        const worldTopic = glossaryTerms.length
+            ? glossaryTerms.join('、')
+            : safeStr(b.corpus?.worldPremise || cast.worldPremise).slice(0, 60);
+        if (corpusName || worldTopic || location) {
+            queries.push(`查找${corpusName ? `《${corpusName}》` : '原著'}中与${worldTopic || location || '当前世界风土与势力规则'}相关的世界设定、风土日常与环境细节描写。`);
+        }
+    } else {
+        const q1Parts = [
+            `围绕${charNames.length ? charNames.join('、') : '当前在场人物'}`,
+            location ? `在「${location}」` : '',
+            topicSnippet ? `（近期语境：${topicSnippet}）` : '',
+            '，查找原著中的相处细节、性格习惯、说话口吻与历史渊源。',
+        ];
+        queries.push(q1Parts.filter(Boolean).join(''));
+
+        const anchors = safeArr(b.futureBucket?.lookaheadAnchors).slice(0, 2);
+        const anchorTitles = anchors.map(a => safeStr(a?.title)).filter(Boolean);
+        const keyItems = [];
+        for (const a of anchors) {
+            for (const item of safeArr(a?.keyItems)) {
+                const it = safeStr(item);
+                if (it && !keyItems.includes(it) && keyItems.length < 4) keyItems.push(it);
+            }
+        }
+        if (anchorTitles.length) {
+            queries.push(`查找与后续篇章「${anchorTitles.join('」「')}」${keyItems.length ? `及关键物件「${keyItems.join('、')}」` : ''}相关的前因筹备、伏笔线索与人物动向。`);
+        }
+    }
+
+    const cleaned = queries.map(safeStr).filter(Boolean).slice(0, 2);
+    return cleaned.length ? cleaned : ['查找当前在场人物的原著性格细节、相处习惯与近期事件背景。'];
+}
+
+function buildRecentChatOverride(ctx, explicit = null) {
+    const source = Array.isArray(explicit) && explicit.length
+        ? explicit
+        : safeArr(ctx?.chat).filter(m => m && (safeStr(m.mes) || safeStr(m.text) || safeStr(m.content)));
+    return source
+        .slice(-6)
+        .map(m => {
+            const roleRaw = safeStr(m?.role).toLowerCase();
+            const role = (roleRaw === 'user' || m?.is_user === true) ? 'user' : 'assistant';
+            const content = stripOracleTags(m?.content ?? m?.text ?? m?.mes ?? '').slice(0, 600);
+            return content ? { role, content } : null;
+        })
+        .filter(Boolean);
+}
+
+export function mergeLibrarianIntoBundle(bundle, libResponse, {
+    subMode = 'semi',
+    cursorOrder = null,
+    mainPromptText = '',
+    queries = [],
+} = {}) {
+    if (!bundle || typeof bundle !== 'object') return bundle;
+    const mode = ['canon', 'semi', 'sandbox'].includes(subMode || bundle.subMode)
+        ? (subMode || bundle.subMode)
+        : 'semi';
+    const isSandbox = mode === 'sandbox';
+    const resolvedCursor = numOrNull(
+        cursorOrder !== null && cursorOrder !== undefined
+            ? cursorOrder
+            : (isSandbox ? (bundle.corpus?.baselineOrder ?? bundle.corpus?.cursorOrder) : bundle.corpus?.cursorOrder),
+    );
+    const res = safeObj(libResponse?.result);
+    const results = safeArr(res.results).length
+        ? safeArr(res.results)
+        : (res.scenes || res.outlines || res.guide || res.characters ? [res] : []);
+
+    const hay = normalizeText(mainPromptText);
+    const seenScenes = new Set();
+    const pastScenes = [];
+    const futureScenes = [];
+    const guideParts = [];
+    const outlines = [];
+    const seenOutlines = new Set();
+    const characters = [];
+    const seenChars = new Set();
+
+    for (const entry of results) {
+        const item = safeObj(entry);
+        const guideText = stripOracleTags(item.guide || '');
+        if (guideText && !guideParts.includes(guideText)) guideParts.push(guideText);
+
+        for (const rawSc of safeArr(item.scenes)) {
+            const sc = safeObj(rawSc);
+            const nodeId = safeStr(sc.node_id || sc.nodeId);
+            const title = safeStr(sc.title || nodeId);
+            const ord = numOrNull(sc.order);
+            const dedupeKey = nodeId || `${title}|${ord ?? ''}`;
+            if (!dedupeKey || seenScenes.has(dedupeKey)) continue;
+            seenScenes.add(dedupeKey);
+
+            const rawText = stripOracleTags(sc.text || sc.prose || sc.excerpt || '');
+            if (!rawText) continue;
+            const isFuture = sc.isFuture === true || (resolvedCursor !== null && ord !== null && ord > resolvedCursor);
+
+            if (isFuture) {
+                if (isSandbox) continue; // Filter out future main-plot spoilers in sandbox mode.
+                if (futureScenes.length >= 4) continue;
+                futureScenes.push({
+                    nodeId,
+                    arcId: safeStr(sc.arc_id || sc.arcId),
+                    arcTitle: safeStr(sc.arc_title || sc.arcTitle),
+                    order: ord,
+                    title,
+                    timelineTag: safeStr(sc.timelineTag),
+                    excerpt: rawText.slice(0, 900),
+                    forDirectorOnly: true,
+                });
+            } else {
+                if (pastScenes.length >= 4) continue;
+                const norm = normalizeText(rawText);
+                if (hay.length >= DEDUPE_MIN_LEN && norm.length >= DEDUPE_MIN_LEN && hay.includes(norm)) {
+                    continue;
+                }
+                pastScenes.push({
+                    nodeId,
+                    arcId: safeStr(sc.arc_id || sc.arcId),
+                    arcTitle: safeStr(sc.arc_title || sc.arcTitle),
+                    order: ord,
+                    title,
+                    timelineTag: safeStr(sc.timelineTag),
+                    excerpt: rawText.slice(0, 900),
+                });
+            }
+        }
+
+        for (const rawOl of safeArr(item.outlines)) {
+            const ol = safeObj(rawOl);
+            const arcId = safeStr(ol.arc_id || ol.arcId);
+            const title = safeStr(ol.title || arcId);
+            const ord = numOrNull(ol.order);
+            const text = stripOracleTags(ol.outline_text || ol.description || ol.text || '').slice(0, 420);
+            if (!text) continue;
+            if (isSandbox && resolvedCursor !== null && ord !== null && ord > resolvedCursor) continue;
+            const key = arcId || `${title}|${ord ?? ''}`;
+            if (seenOutlines.has(key) || outlines.length >= 6) continue;
+            seenOutlines.add(key);
+            outlines.push({ arcId, title, order: ord, text });
+        }
+
+        for (const rawCh of safeArr(item.characters)) {
+            const ch = safeObj(rawCh);
+            const name = safeStr(ch.name);
+            const body = stripOracleTags(ch.body || ch.summary || '').slice(0, 500);
+            if (!name || !body || seenChars.has(name) || characters.length >= 4) continue;
+            seenChars.add(name);
+            characters.push({ name, body });
+        }
+    }
+
+    const effectiveQueries = safeArr(queries).length
+        ? safeArr(queries).map(safeStr).filter(Boolean)
+        : results.map(r => safeStr(r?.query)).filter(Boolean);
+
+    bundle.librarianBucket = {
+        used: true,
+        cached: Boolean(res.cached),
+        engineUsed: safeStr(res.engineUsed || results[0]?.engine || 'librarian'),
+        queries: effectiveQueries,
+        guide: guideParts.join('\n').slice(0, 900),
+        pastScenes,
+        futureScenes,
+        outlines,
+        characters,
+    };
+    return bundle;
+}
+
 export async function askLibrarianGuarded({
     host = globalThis,
     ctx = null,
     state = null,
     queries = [],
     purpose = 'canon',
+    force = false,
+    currentOrder = undefined,
+    recentChatOverride = null,
+    onProgress = null,
     signal = null,
 } = {}) {
     if (signal?.aborted) return { ok: false, skipped: true, reason: 'aborted' };
@@ -1108,28 +1329,40 @@ export async function askLibrarianGuarded({
     const floor = Number(ctx?.chat?.length) || 0;
     const lastFloor = Number.isFinite(Number(st.lastLibrarianFloor)) ? Number(st.lastLibrarianFloor) : -999;
     const cursorChanged = st.canonCursorOrder !== st.lastLibrarianCursor;
-    if (purpose !== 'manual' && !cursorChanged && floor - lastFloor < LIBRARIAN_COOLDOWN_FLOORS) {
+    if (!force && purpose !== 'manual' && !cursorChanged && floor - lastFloor < LIBRARIAN_COOLDOWN_FLOORS) {
         return { ok: false, skipped: true, reason: 'cooldown' };
     }
 
     const role = purpose === 'inspiration' ? 'inspiration' : 'canon';
     const corpusId = safeStr(st.corpusId || probe.corpusId);
-    const maxOrder = numOrNull(st.canonCursorOrder ?? probe.binding?.effectiveMaxOrder);
+    const isSandbox = state?.lorecodexSubMode === 'sandbox';
+    const maxOrder = currentOrder !== undefined
+        ? numOrNull(currentOrder)
+        : numOrNull(isSandbox
+            ? (state?.lorecodexBaselineOrder ?? st.canonCursorOrder ?? probe.binding?.effectiveMaxOrder)
+            : (st.canonCursorOrder ?? probe.binding?.effectiveMaxOrder));
     const lookaheadSteps = numOrNull(st.lookaheadSteps) ?? (state?.lorecodexSubMode === 'canon' ? 4 : state?.lorecodexSubMode === 'semi' ? 5 : 0);
+    const chatOverride = buildRecentChatOverride(ctx, recentChatOverride);
 
     try {
         // Strictly do NOT call prepareOraclePlanning (would overwrite Story Oracle caches).
+        const payload = {
+            queries: queryList,
+            role,
+            corpusId,
+            currentOrder: maxOrder,
+            maxOrder,
+            lookaheadSteps,
+            callerLabel: '初月·典籍',
+            showUiFeedback: true,
+            ...(chatOverride.length ? { recentChatOverride: chatOverride } : {}),
+            ...(typeof onProgress === 'function' ? { onProgress } : {}),
+            signal,
+            callIndex: 1,
+            callTotal: 1,
+        };
         const res = await withTimeout(
-            probe.api.askLibrarian({
-                queries: queryList,
-                role,
-                corpusId,
-                maxOrder,
-                lookaheadSteps,
-                signal,
-                callIndex: 1,
-                callTotal: 1,
-            }),
+            probe.api.askLibrarian(payload),
             LIBRARIAN_TIMEOUT_MS,
             signal,
             'librarian_timeout',
@@ -1138,12 +1371,19 @@ export async function askLibrarianGuarded({
         const cleaned = typeof obj.text === 'string'
             ? { ...obj, text: stripOracleTags(obj.text) }
             : obj;
-        return { ok: Boolean(cleaned.ok !== false), skipped: false, role, result: cleaned };
+        return {
+            ok: Boolean(cleaned.ok !== false && !cleaned.error),
+            skipped: false,
+            role,
+            queries: queryList,
+            result: cleaned,
+        };
     } catch (err) {
         return {
             ok: false,
             skipped: false,
             role,
+            queries: queryList,
             reason: err?.name === 'AbortError' ? 'aborted' : (err?.message || 'librarian_error'),
         };
     }

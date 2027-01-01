@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    LIBRARIAN_TIMEOUT_MS,
     probeLoreCodex,
     listAvailableCorpora,
     sampleWindow,
     dedupeCrossSource,
     askLibrarianGuarded,
+    buildLibrarianQueries,
+    mergeLibrarianIntoBundle,
     installV1PassiveCache,
 } from '../lorecodex-bridge.js';
 
@@ -630,7 +633,8 @@ test('buildEpisodeInjection: 区分开幕与持续回合、子模式提示与收
 // ============================================================
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { Director, KEY, DEFAULT_SETTINGS_KEY } from '../engine.js';
+import { Director, config, KEY, DEFAULT_SETTINGS_KEY } from '../engine.js';
+import { Diagnostics } from '../diagnostics.js';
 import { nativeHeaderReference } from '../headers.js';
 import { mountLorecodexUI } from '../lorecodex-ui.js';
 
@@ -1448,4 +1452,302 @@ test('probeLoreCodex 加固: 多窗口/frame 穿透（忽略跨域异常）与 e
     assert.equal(p2.tier, 'v2');
     assert.equal(p2.corpusId, 'spring_story');
 });
+
+test('方案 A: LIBRARIAN_TIMEOUT_MS >= 600000、config 默认开启与 buildLibrarianQueries / mergeLibrarianIntoBundle 三态分流', () => {
+    assert.ok(LIBRARIAN_TIMEOUT_MS >= 600000, `LIBRARIAN_TIMEOUT_MS should be >= 600000, got ${LIBRARIAN_TIMEOUT_MS}`);
+    assert.equal(config({}).lorecodexLibrarian, true);
+    assert.equal(config({ lorecodexLibrarian: false }).lorecodexLibrarian, false);
+    assert.equal(config({ lorecodexLibrarian: true }).lorecodexLibrarian, true);
+
+    const baseBundle = {
+        corpus: { id: 'b1', name: '春物档案', cursorOrder: 5, baselineOrder: 5, worldPremise: '总武高日常' },
+        castAndWorldBucket: {
+            characters: [{ name: '比企谷八幡' }, { name: '雪之下雪乃' }],
+            glossary: [{ term: '侍奉部', desc: '特别活动室' }],
+        },
+        futureBucket: {
+            lookaheadAnchors: [
+                { arcId: 'a6', order: 6, title: '林间合宿', keyItems: ['手电筒', '咖喱'] },
+                { arcId: 'a7', order: 7, title: '文化祭', keyItems: ['会议录'] },
+            ],
+        },
+    };
+
+    const qCanon = buildLibrarianQueries({ subMode: 'canon', bundle: baseBundle, recentText: '两人在活动室喝红茶。', sceneInfo: { location: '侍奉部活动室' } });
+    assert.ok(qCanon.length === 2);
+    assert.ok(qCanon[0].includes('比企谷八幡') && qCanon[0].includes('侍奉部活动室'));
+    assert.ok(qCanon[1].includes('林间合宿') && qCanon[1].includes('手电筒'));
+
+    const qSand = buildLibrarianQueries({ subMode: 'sandbox', bundle: baseBundle, recentText: '放学后准备买咖啡。', sceneInfo: { location: '走廊' } });
+    assert.ok(qSand.length === 2);
+    assert.ok(qSand[0].includes('比企谷八幡'));
+    assert.ok(!qSand.join('').includes('林间合宿'));
+    assert.ok(qSand[1].includes('春物档案') && qSand[1].includes('侍奉部'));
+
+    const dupSnippet = '这是一段长度明显超过二十四个字符且已经在主提示词中出现过的原著片段。';
+    const libResp = {
+        ok: true,
+        result: {
+            ok: true,
+            cached: true,
+            engineUsed: '司书模型检索 (tree-llm)',
+            results: [{
+                query: qCanon[0],
+                guide: '关注角色嘴硬心软的留白。<lorecodex_oracle_orchestration>STRIP</lorecodex_oracle_orchestration>',
+                scenes: [
+                    { node_id: 'sc_dup', order: 4, isFuture: false, title: '重复幕', text: dupSnippet },
+                    { node_id: 'sc_past', order: 5, isFuture: false, title: '红茶午后', timelineTag: '[已发生]', text: '她轻轻把杯沿转了半圈，没有抬头，只说了句水温正好。' },
+                    { node_id: 'sc_future', order: 6, isFuture: true, title: '夜半试胆', timelineTag: '[未来]', text: '合宿当晚林道起了薄雾，手电筒光束晃过树梢。' },
+                ],
+                outlines: [
+                    { arc_id: 'a5', order: 5, title: '午后活动室', description: '日常磨合' },
+                    { arc_id: 'a6', order: 6, title: '林间合宿', description: '即将启程的合宿' },
+                ],
+                characters: [{ name: '雪之下雪乃', body: '言辞锋利却格外守诺。' }],
+            }],
+        },
+    };
+
+    const canonBundle = structuredClone(baseBundle);
+    mergeLibrarianIntoBundle(canonBundle, libResp, { subMode: 'canon', cursorOrder: 5, mainPromptText: `前文 ${dupSnippet} 后文`, queries: qCanon });
+    assert.equal(canonBundle.librarianBucket.used, true);
+    assert.equal(canonBundle.librarianBucket.cached, true);
+    assert.equal(canonBundle.librarianBucket.pastScenes.length, 1);
+    assert.equal(canonBundle.librarianBucket.pastScenes[0].nodeId, 'sc_past');
+    assert.equal(canonBundle.librarianBucket.futureScenes.length, 1);
+    assert.equal(canonBundle.librarianBucket.futureScenes[0].forDirectorOnly, true);
+    assert.ok(!canonBundle.librarianBucket.guide.includes('lorecodex_oracle_orchestration'));
+    assert.equal(canonBundle.librarianBucket.outlines.length, 2);
+
+    const sandboxBundle = structuredClone(baseBundle);
+    mergeLibrarianIntoBundle(sandboxBundle, libResp, { subMode: 'sandbox', cursorOrder: 5, mainPromptText: '', queries: qSand });
+    assert.equal(sandboxBundle.librarianBucket.futureScenes.length, 0);
+    assert.equal(sandboxBundle.librarianBucket.outlines.length, 1);
+    assert.equal(sandboxBundle.librarianBucket.outlines[0].arcId, 'a5');
+});
+
+test('方案 A 端到端: canon/semi/sandbox 三态均真调 askLibrarian、注入第 3 层 librarianEvidence、落诊断日志且开关可关闭', async () => {
+    const prevLC = globalThis.LoreCodexAPI;
+    const askCalls = [];
+    const poolMessagesByCall = [];
+
+    globalThis.LoreCodexAPI = {
+        apiVersion: 2,
+        capabilities: { supportsStructuredTimeline: true, supportsCorpusMeta: true, supportsLoreWindow: true, supportsStrictSpoilerGate: true },
+        getBindingState: () => ({ enabled: true, localMode: true, activeCorpusId: 'book-a', activeCorpusName: '北城志', effectiveMaxOrder: 10, lookaheadSteps: 4 }),
+        listCorpora: async () => [{ id: 'book-a', name: '北城志', maxOrderAvailable: 20, defaultMaxOrder: 10, orderLabel: '章节进度' }],
+        getCorpusMeta: () => ({
+            ok: true, corpusId: 'book-a', corpusName: '北城志', worldPremise: '蒸汽港城',
+            aliases: [], glossary: [{ term: '北城商会', desc: '海运与拍卖' }], toneRoutingHints: '', spoilerGate: { order_label: '章节进度' },
+            graphData: [{ s: '陆川', r: '搭档', o: '周宁', w: 0.8 }],
+        }),
+        executeBookTool: async (tool, args) => {
+            if (tool === 'lore_get_overview') {
+                return {
+                    ok: true,
+                    corpusName: '北城志',
+                    unlockedArcs: [{ arc_id: 'arc_10', order: 10, title: '雨夜库房', characters: ['陆川'], tone_tags: ['权谋/悬疑'] }],
+                    upcomingArcs: [{ arc_id: 'arc_12', order: 12, title: '北城拍卖会', characters: ['陆川', '秦婆'], key_items: ['红蜡信封'], tone_tags: ['权谋/悬疑'] }],
+                    characters: ['陆川', '周宁'],
+                };
+            }
+            if (tool === 'lore_get_window') {
+                return {
+                    ok: true,
+                    scenes: [
+                        { node_id: 's10', arc_id: 'arc_10', arc_title: '雨夜库房', order: 10, title: '台阶拾表', summary: '雨夜善后', characters: ['陆川'], isFuture: false },
+                        { node_id: 's12', arc_id: 'arc_12', arc_title: '北城拍卖会', order: 12, title: '拍卖序幕', summary: '红蜡信封', characters: ['陆川', '秦婆'], directorBrief: { excerpt: '拍卖前夜调包名录' }, isFuture: true },
+                    ],
+                };
+            }
+            if (tool === 'lore_get_character') {
+                return { ok: true, name: args.name, canonProfiles: [{ body: `${args.name}沉稳克制` }], unlockedAppearances: [], futureAppearances: [] };
+            }
+            return { ok: true, hits: [] };
+        },
+        askLibrarian: async (opts) => {
+            opts?.onProgress?.({ summary: '司书正在翻阅第 10 章…' });
+            askCalls.push(opts);
+            return {
+                ok: true,
+                cached: false,
+                engineUsed: '司书模型检索 (tree-llm)',
+                results: [{
+                    query: opts.queries?.[0] || '',
+                    guide: '注意陆川说话时的停顿与细节。',
+                    scenes: [
+                        { node_id: 'lib_p1', arc_id: 'arc_10', arc_title: '雨夜库房', order: 10, isFuture: false, title: '灯下对账', text: '陆川把半枚铜印按在吸墨纸边沿，声音压得很低。' },
+                        { node_id: 'lib_f1', arc_id: 'arc_12', arc_title: '北城拍卖会', order: 12, isFuture: true, title: '红蜡暗信', text: '秦婆将红蜡封函藏进账册夹页，只等夜钟敲响。' },
+                    ],
+                    outlines: [
+                        { arc_id: 'arc_10', order: 10, title: '雨夜库房', description: '旧案余波未散' },
+                        { arc_id: 'arc_12', order: 12, title: '北城拍卖会', description: '拍卖暗流涌动' },
+                    ],
+                    characters: [{ name: '陆川', body: '习惯先看门锁再落座。' }],
+                }],
+            };
+        },
+    };
+
+    try {
+        const ctx = {
+            characterId: 0,
+            characters: [{ avatar: 'a.png', description: '蒸汽港城', personality: '沉稳' }],
+            chatId: 'LC-SCHEME-A',
+            chatMetadata: {},
+            extensionSettings: {
+                [DEFAULT_SETTINGS_KEY]: {
+                    setupVersion: 1,
+                    headerPreset: nativeHeaderReference('典籍司书预设'),
+                    injectionMode: 'system',
+                    targetCount: 6,
+                    triggerProbability: 100,
+                },
+            },
+            getPresetManager: () => ({
+                getCompletionPresetByName: () => ({
+                    prompts: [{ identifier: 'style', role: 'system', content: '克制叙事' }],
+                }),
+            }),
+            chat: [
+                { is_user: false, mes: '雨夜开场。', gen_finished: 'done' },
+                { is_user: true, name: '玩家', mes: '我和陆川在档案室翻看旧账。' },
+                { is_user: false, mes: '灯火摇曳，陆川合上泛黄的旧账本，指尖在桌沿轻叩两下。'.repeat(6), gen_finished: 'done' },
+            ],
+        };
+        const diagnostics = new Diagnostics(() => ctx);
+        const d = new Director({
+            context: () => ctx,
+            diagnostics,
+            request: async (_c, messages, _s, _sig, _onProg, kind) => {
+                if (kind === 'lorecodexUnlock') return JSON.stringify({ allowed: [], blocked: [] });
+                poolMessagesByCall.push(messages);
+                return JSON.stringify({
+                    events: Array.from({ length: 6 }, (_, i) => ({
+                        id: `ev${i}`, title: `事件${i}`, summary: `摘要${i}`, content: `内容${i}`,
+                        core: `核心${i}`, development: '展开', closing: '收尾',
+                        type: 'daily', severity: 'ordinary', weight: 10, duration: 2, danger: false, nodeId: 0, arcId: '', motif: 'M3',
+                    })),
+                    scene: { time: '夜', location: '档案室', characters: ['陆川'], stage: '第一卷' },
+                });
+            },
+            inject: () => {},
+            persist: () => {},
+            log: () => {},
+            rng: () => 0,
+            makeId: (() => { let i = 0; return () => `sa_${++i}`; })(),
+            now: () => 300000,
+            defer: () => {},
+        });
+
+        const s = d.state();
+        s.enabled = true;
+        s.lorecodexMode = true;
+        s.lorecodexLibrarian = true;
+        d.lorecodex.ensureState(ctx, s);
+        s.lorecodexState.corpusId = 'book-a';
+        s.lorecodexState.canonCursorOrder = 10;
+
+        for (const subMode of ['canon', 'semi', 'sandbox']) {
+            const beforeAsk = askCalls.length;
+            const beforePool = poolMessagesByCall.length;
+            if (s.lorecodexSubMode !== subMode) d.lorecodex.switchSubMode(ctx, s, subMode);
+            if (subMode === 'sandbox') {
+                s.lorecodexBaselineOrder = 10;
+                s.lorecodexState.canonCursorOrder = 10;
+            }
+            const ok = await d.lorecodex.prepare({ manual: true, replace: true, draw: false });
+            assert.equal(ok, true, `${subMode} prepare should succeed`);
+            assert.equal(askCalls.length, beforeAsk + 1, `${subMode} must invoke askLibrarian`);
+
+            const call = askCalls.at(-1);
+            assert.equal(call.currentOrder, 10);
+            assert.equal(call.maxOrder, 10);
+            assert.equal(call.callerLabel, '初月·典籍');
+            assert.equal(call.showUiFeedback, true);
+            assert.ok(Array.isArray(call.queries) && call.queries.length > 0);
+            assert.ok(Array.isArray(call.recentChatOverride) && call.recentChatOverride.length > 0);
+
+            const msgs = poolMessagesByCall[beforePool];
+            assert.ok(msgs.length === 9 || (msgs.length === 10 && msgs[9].content.includes('本次生成事件时顺便识别正文格式')),
+                `${subMode} must preserve 9-layer message stack (optional 10th requestReading)`);
+            assert.ok(msgs[8].content.includes('【典籍终审提醒】'), `${subMode} layer 8 must be director reminder`);
+            const layer3 = JSON.parse(msgs[2].content);
+            assert.ok(layer3.librarianEvidence, `${subMode} must inject librarianEvidence in layer 3`);
+            assert.ok(layer3.librarianEvidence.guide.includes('陆川说话时的停顿'));
+            assert.ok(layer3.librarianEvidence.pastScenes.some(sc => sc.title === '灯下对账'));
+            if (subMode === 'sandbox') {
+                assert.equal(layer3.librarianEvidence.futureScenes.length, 0, 'sandbox must strip future spoiler scenes');
+            } else {
+                assert.equal(layer3.librarianEvidence.futureScenes.length, 1);
+                assert.equal(layer3.librarianEvidence.futureScenes[0].forDirectorOnly, true);
+            }
+        }
+
+        // Verify diagnostic logs captured both local sampling and librarian retrieval
+        const sampleLogs = diagnostics.entries.filter(e => e.stage === '典籍本地采样' && e.status === 'info');
+        const libLogs = diagnostics.entries.filter(e => e.stage === '典籍司书检索' && e.status === 'info');
+        assert.ok(sampleLogs.length >= 3);
+        assert.ok(libLogs.length >= 3);
+        assert.ok(libLogs[0].message.includes('命中'));
+
+        // Verify status view exposes completed librarian status and clears liveActivity
+        const statusView = d.lorecodex.getStatusView(ctx, s);
+        assert.equal(statusView.liveActivity, '');
+        assert.ok(statusView.librarianStatus.includes('司书已检索'));
+
+        // Disable toggle -> skips askLibrarian while still sampling and producing pool
+        const beforeDisabledAsk = askCalls.length;
+        s.lorecodexLibrarian = false;
+        const okOff = await d.lorecodex.prepare({ manual: true, replace: true, draw: false });
+        assert.equal(okOff, true);
+        assert.equal(askCalls.length, beforeDisabledAsk);
+        const offLayer3 = JSON.parse(poolMessagesByCall.at(-1)[2].content);
+        assert.equal(offLayer3.librarianEvidence, undefined);
+    } finally {
+        if (prevLC === undefined) delete globalThis.LoreCodexAPI;
+        else globalThis.LoreCodexAPI = prevLC;
+    }
+});
+
+test('方案 A UI: lorecodex-ui 渲染 lorecodexLibrarian 月亮开关并展示实时司书状态且零黑话', () => {
+    const makeEl = () => ({
+        children: [],
+        hidden: false,
+        disabled: false,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        addEventListener() {},
+        removeEventListener() {},
+        setAttribute() {},
+        replaceChildren(...n) { this.children = [...n]; },
+        append(...n) { this.children.push(...n); },
+        querySelector() { return makeEl(); },
+        querySelectorAll() { return []; },
+    });
+    const phaseNoteEl = makeEl();
+    const host = makeEl();
+    host.ownerDocument = { defaultView: { addEventListener() {}, removeEventListener() {} }, createElement: () => makeEl(), activeElement: null };
+    host.querySelector = sel => sel === '[data-lorecodex="phase-note"]' ? phaseNoteEl : makeEl();
+    const director = {
+        busy: false,
+        lorecodex: {
+            getStatusView: () => ({
+                status: 'ready', tier: 2, bookTitle: '北城志', cursorOrder: 5, phase: 'interlude',
+                chapters: [], divergenceCount: 0, liveActivity: '司书正在翻阅第 5 章…', librarianStatus: '司书已检索（命中 2 幕）',
+            }),
+        },
+    };
+    const ui = mountLorecodexUI(host, director, () => ({}));
+    assert.ok(host.innerHTML.includes('data-setting="lorecodexLibrarian"'));
+    assert.ok(host.innerHTML.includes('启用司书深度检索'));
+    for (const bad of ['askLibrarian', 'LoreCodexAPI', 'maxOrder', 'nodeId:0']) {
+        assert.ok(!host.innerHTML.includes(bad), `unexpected jargon: ${bad}`);
+    }
+    ui.refresh({ enabled: true, lorecodexMode: true, lorecodexLibrarian: true }, { lorecodexMode: true, lorecodexLibrarian: true });
+    assert.ok(phaseNoteEl.textContent.includes('司书正在翻阅第 5 章…'));
+    ui.dispose();
+});
+
 

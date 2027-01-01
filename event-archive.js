@@ -17,7 +17,7 @@ const fields = [
 ];
 const modeFields = [
     'storyMode', 'progressionMode', 'visualPlay', 'diceMode', 'doupoChoice',
-    'lorecodexMode', 'lorecodexSubMode', 'lorecodexManual', 'lorecodexUseEmbeddedWB',
+    'lorecodexMode', 'lorecodexSubMode', 'lorecodexManual', 'lorecodexLibrarian', 'lorecodexUseEmbeddedWB',
     'lorecodexAutoCursor', 'lorecodexBaselineOrder', 'lorecodexInterludePace',
 ];
 

@@ -1,4 +1,4 @@
-import { probeLoreCodex, listAvailableCorpora, extractOverviewChapters, sampleWindow, dedupeCrossSource, askLibrarianGuarded } from './lorecodex-bridge.js';
+import { probeLoreCodex, listAvailableCorpora, extractOverviewChapters, sampleWindow, dedupeCrossSource, askLibrarianGuarded, buildLibrarianQueries, mergeLibrarianIntoBundle } from './lorecodex-bridge.js';
 import {
     calibrateScale, detectNarrativePhase, assignSlotMotifs, validateLoreCodexEvent,
     lorecodexPrompt, lorecodexDirectorReminder, buildPoolMessages,
@@ -130,6 +130,8 @@ export class LoreCodexMode {
         this._autoSyncedKeys = new Set();
         this._lastTurnNodeDeltas = [];
         this._lastTurnDivAddedIds = [];
+        this._liveActivity = '';
+        this._lastLibrarianSummary = '';
     }
 
     ensureState(ctx, s) {
@@ -635,6 +637,9 @@ export class LoreCodexMode {
             embeddedWbNote,
             autoCursor: targetState?.lorecodexAutoCursor !== false,
             manual: targetState?.lorecodexManual === true,
+            librarianEnabled: targetState?.lorecodexLibrarian !== false,
+            liveActivity: this._liveActivity || '',
+            librarianStatus: this._lastLibrarianSummary || '',
             interludeTurns: st.interludeTurns || 0,
             turnsSinceLastEvent: st.turnsSinceLastEvent || 0,
             pace: targetState?.lorecodexInterludePace || 'balanced',
@@ -805,26 +810,110 @@ export class LoreCodexMode {
             });
             if (!this.current(ctx, s, epoch, controller.signal)) return false;
 
-            // Optional low-frequency askLibrarian only on cursor jump (guarded).
             const subMode = s.lorecodexSubMode || 'semi';
-            if (probe.tier === 'v2' && st.canonCursorOrder !== st.lastLibrarianCursor && subMode !== 'sandbox') {
-                const floorNow = ctx.chat.length;
-                if (floorNow - st.lastLibrarianFloor >= 3) {
-                    try {
-                        await askLibrarianGuarded({
-                            host: safeHost(),
-                            ctx,
-                            state: s,
-                            queries: [bundle?.futureBucket?.lookaheadAnchors?.[0]?.title].filter(Boolean),
-                            purpose: 'canon',
-                            signal: controller.signal,
+            const pastCount = bundle?.pastBucket?.recentUnlockedScenes?.length || 0;
+            const futureCount = bundle?.futureBucket?.lookaheadAnchors?.length || 0;
+            const charCount = (bundle?.castAndWorldBucket?.characters || bundle?.castBucket?.characters || []).length;
+            d.trace(
+                '典籍本地采样',
+                'info',
+                `已读取《${bundle?.corpus?.name || st.corpusName || st.corpusId || '原作书库'}》脉络（过去 ${pastCount} 幕 · 前瞻 ${futureCount} 章 · 人物 ${charCount} 位）`,
+                {
+                    corpusId: bundle?.corpus?.id || st.corpusId || '',
+                    cursorOrder: st.canonCursorOrder,
+                    subMode,
+                    sampledMs: bundle?.meta?.sampledMs,
+                },
+                s.owner,
+                '',
+            );
+
+            // Scheme A: deep askLibrarian retrieval across canon / semi / sandbox when enabled.
+            if (s.lorecodexLibrarian !== false && probe.tier === 'v2' && probe.capabilities.supportsAskLibrarian) {
+                const queries = buildLibrarianQueries({
+                    subMode,
+                    bundle,
+                    recentText,
+                    sceneInfo: {
+                        characters: (bundle?.castAndWorldBucket?.characters || bundle?.castBucket?.characters || []).map(c => c.name),
+                        location: s.poolScene?.location || '',
+                        stage: s.poolScene?.stage || '',
+                    },
+                });
+                const recentChatOverride = (Array.isArray(plan?.recent) && plan.recent.length
+                    ? plan.recent
+                    : (Array.isArray(ctx?.chat) ? ctx.chat.filter(m => m && (m.mes || m.text)) : []))
+                    .slice(-6)
+                    .map(m => ({
+                        role: (m.role === 'user' || m.is_user) ? 'user' : 'assistant',
+                        content: String(m.text ?? m.mes ?? '').trim().slice(0, 600),
+                    }))
+                    .filter(m => m.content);
+                const currentOrder = subMode === 'sandbox'
+                    ? (s.lorecodexBaselineOrder ?? st.canonCursorOrder ?? null)
+                    : st.canonCursorOrder;
+                this._liveActivity = '司书正在翻阅原著…';
+                d.changed?.();
+                try {
+                    const libRes = await askLibrarianGuarded({
+                        host: safeHost(),
+                        ctx,
+                        state: s,
+                        queries,
+                        purpose: 'canon',
+                        force: true,
+                        currentOrder,
+                        recentChatOverride,
+                        signal: controller.signal,
+                        onProgress: ev => {
+                            const summary = typeof ev === 'string' ? ev.trim() : String(ev?.summary || ev?.message || '').trim();
+                            this._liveActivity = summary || '司书正在翻阅原著…';
+                            d.changed?.();
+                        },
+                    });
+                    controller.signal.throwIfAborted();
+                    if (!this.current(ctx, s, epoch, controller.signal)) return false;
+                    if (libRes?.ok) {
+                        mergeLibrarianIntoBundle(bundle, libRes, {
+                            subMode,
+                            cursorOrder: currentOrder,
+                            mainPromptText,
+                            queries,
                         });
-                        st.lastLibrarianFloor = floorNow;
+                        const lb = bundle.librarianBucket || {};
+                        const sceneCount = (lb.pastScenes?.length || 0) + (lb.futureScenes?.length || 0);
+                        const outlineCount = lb.outlines?.length || 0;
+                        const engineUsed = lb.engineUsed || libRes.result?.engineUsed || 'librarian';
+                        const engineShort = String(engineUsed).replace(/\s*\([^)]*\)\s*$/, '').trim() || engineUsed;
+                        const sceneTitles = [...(lb.pastScenes || []), ...(lb.futureScenes || [])].map(sc => sc.title).filter(Boolean);
+                        const cached = Boolean(lb.cached);
+                        st.lastLibrarianFloor = ctx.chat.length;
                         st.lastLibrarianCursor = st.canonCursorOrder;
-                    } catch {
-                        controller.signal.throwIfAborted();
-                        d.trace('典籍司书降级', 'warn', '司书检索不可用，已回退至本地双向窗口。', {}, s.owner, '');
+                        this._lastLibrarianSummary = `司书已检索（${engineShort} · 命中 ${sceneCount} 幕）`;
+                        d.trace(
+                            '典籍司书检索',
+                            'info',
+                            `LoreCodex 司书检索完成（${engineUsed}${cached ? ' · 缓存' : ''} · 命中 ${sceneCount} 段原文 / ${outlineCount} 条章纲）`,
+                            { queries, hitScenes: sceneTitles },
+                            s.owner,
+                            '',
+                        );
+                    } else if (libRes?.reason === 'aborted') {
+                        const err = new Error('典籍司书检索已取消');
+                        err.name = 'AbortError';
+                        throw err;
+                    } else {
+                        const reason = libRes?.result?.error || libRes?.reason || '司书检索未返回结果';
+                        this._lastLibrarianSummary = '司书本次未命中，已回退本地采样';
+                        d.trace('典籍司书检索', 'warn', `LoreCodex 司书检索未完成（${reason}），已回退本地双向窗口。`, { queries }, s.owner, '');
                     }
+                } catch (err) {
+                    if (err?.name === 'AbortError' || controller.signal.aborted) throw err;
+                    this._lastLibrarianSummary = '司书检索异常，已回退本地采样';
+                    d.trace('典籍司书检索', 'warn', `LoreCodex 司书检索异常（${err?.message || 'unknown'}），已回退本地双向窗口。`, { queries }, s.owner, '');
+                } finally {
+                    this._liveActivity = '';
+                    d.changed?.();
                 }
             }
 

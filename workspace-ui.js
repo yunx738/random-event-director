@@ -894,9 +894,13 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
                 mini('title').textContent = title;
                 mini('hint').textContent = hint;
             }
-            if (preparing) mini('hint').textContent = director.fill?.kind === 'instant'
-                ? '正在读取眼前情境，临时抽取一段卷间逸事…'
-                : '正在翻阅原作脉络与近期正文，准备候选…';
+            if (preparing) {
+                const codexLive = view?.liveActivity || director.lorecodex?._liveActivity || '';
+                mini('hint').textContent = director.fill?.kind === 'instant'
+                    ? '正在读取眼前情境，临时抽取一段卷间逸事…'
+                    : codexLive || '正在翻阅原作脉络与近期正文，准备候选…';
+                if (codexLive) get('event-hint').textContent = codexLive;
+            }
             mini('reveal').hidden = !(episode || pending) || failed;
             mini('content').textContent = sceneDetail(episode?.event || pending);
             button('reroll').disabled = !state?.enabled || director.busy || preparing || actionRunning;

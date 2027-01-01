@@ -189,7 +189,7 @@ export function mountUI(director, context, doc = document) {
                 const key = currentStyle(s);
                 el.value = key;
                 field('writing-help').textContent = styles[key].help + ' 下次生成事件池时生效。';
-            } else if (el.type === 'checkbox') el.checked = Boolean(s?.[name]);
+            } else if (el.type === 'checkbox') el.checked = name === 'lorecodexLibrarian' ? s?.[name] !== false : Boolean(s?.[name]);
             else if (doc.activeElement !== el) el.value = s?.[name] ?? '';
         }
         field('feimu-options').inert = !s?.feimu;

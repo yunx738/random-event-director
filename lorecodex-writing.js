@@ -35,6 +35,7 @@ export const LORECODEX_SOURCE_RULE = [
     '匹配到人物、物品或篇章只代表可能相关，不证明进度已到、前置已成立或事件已发生。',
     '当本局正文与原作资料冲突时，一律以本局正文为准；绝不强行降智、换人顶包或抹掉玩家已经造成的改变。',
     '原作风格参考（authorStyle）只供把握事件尺度、说话语气与心理留白，绝不照抄参考片段中的旧桥段。',
+    'librarianEvidence 为 LoreCodex 司书翻阅原著定位到的高相关原文与脉络，请借此还原人物独有的说话质感、小动作与事件因果，切勿原样照抄台词复读旧桥段；其中的 futureScenes（forDirectorOnly）仅用于幕后铺垫与防矛盾，严禁向玩家泄底。',
 ].join('');
 
 /**
@@ -640,6 +641,44 @@ export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, brief
             antiOoc: (authorStyle.antiOocTaboos || []).slice(0, 6),
             exemplars: (authorStyle.exemplars || []).slice(0, 2).map(e => stripOracleMarkup(e.excerpt)),
         } : null,
+        ...(b.librarianBucket?.used ? {
+            librarianEvidence: {
+                engineUsed: b.librarianBucket.engineUsed || '',
+                cached: Boolean(b.librarianBucket.cached),
+                queries: Array.isArray(b.librarianBucket.queries) ? b.librarianBucket.queries : [],
+                guide: stripOracleMarkup(b.librarianBucket.guide || ''),
+                pastScenes: (b.librarianBucket.pastScenes || []).slice(0, 4).map(sc => ({
+                    nodeId: sc.nodeId || '',
+                    arcTitle: sc.arcTitle || '',
+                    order: sc.order ?? null,
+                    title: sc.title || '',
+                    timelineTag: sc.timelineTag || '',
+                    excerpt: stripOracleMarkup(sc.excerpt || ''),
+                })),
+                futureScenes: (b.librarianBucket.futureScenes || []).slice(0, 4).map(sc => ({
+                    nodeId: sc.nodeId || '',
+                    arcTitle: sc.arcTitle || '',
+                    order: sc.order ?? null,
+                    title: sc.title || '',
+                    timelineTag: sc.timelineTag || '',
+                    excerpt: stripOracleMarkup(sc.excerpt || ''),
+                    forDirectorOnly: true,
+                    usage: '仅供幕后导演铺设伏笔与防矛盾，严禁向玩家泄底',
+                })),
+                outlines: (b.librarianBucket.outlines || []).slice(0, 6).map(ol => ({
+                    arcId: ol.arcId || '',
+                    title: ol.title || '',
+                    order: ol.order ?? null,
+                    text: stripOracleMarkup(ol.text || ''),
+                })),
+                ...(Array.isArray(b.librarianBucket.characters) && b.librarianBucket.characters.length ? {
+                    characters: b.librarianBucket.characters.slice(0, 4).map(ch => ({
+                        name: ch.name || '',
+                        body: stripOracleMarkup(ch.body || ''),
+                    })),
+                } : {}),
+            },
+        } : {}),
         slotPlan: slots.map((m, idx) => ({ slot: idx + 1, source: 'interlude', motif: m.label })),
     };
 

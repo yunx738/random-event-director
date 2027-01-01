@@ -19,7 +19,7 @@ export function hasV3Data(state) {
 }
 export const DEFAULTS = Object.freeze({ enabled: false, inspirationEnabled: true, writingStyle: '', storyLength: 'natural', strictPool: false, smartExtract: true, semanticRefinement: false, triggerProbability: 25, fixedRoundEnabled: false, fixedRoundInterval: 5, targetCount: 10,
     refillThreshold: 2, expiryTurns: 5, feimu: false, feimuLevel: 'balanced', majorEventTurns: 5, stageTurns: 3, storyTurns: 5, doupoTurns: 5, endingMode: 'fixed', trackerDisplay: 'auto', diceMode: 'pool', storyMode: false, storyManual: false,
-    lorecodexMode: false, lorecodexSubMode: 'semi', lorecodexManual: false, lorecodexTurns: 5, lorecodexInterludePace: 'balanced', lorecodexUseEmbeddedWB: 'auto', lorecodexAutoCursor: true, lorecodexBaselineOrder: null,
+    lorecodexMode: false, lorecodexSubMode: 'semi', lorecodexManual: false, lorecodexLibrarian: true, lorecodexTurns: 5, lorecodexInterludePace: 'balanced', lorecodexUseEmbeddedWB: 'auto', lorecodexAutoCursor: true, lorecodexBaselineOrder: null,
     progressionMode: false, progressionCycles: 5, contextMessages: 6, hideDice: false,
     allowCrises: true, showArrivals: true,
     timeoutSeconds: 45, unlimitedGenerationTime: true, useCurrentModel: true, outgoingInjection: true, injectionMode: 'force', forceInjection: true, model: '', worldNotes: '', directorPreset: null, headerPreset: null });
@@ -49,6 +49,7 @@ export function config(raw = {}) {
         lorecodexMode,
         lorecodexSubMode: ['canon', 'semi', 'sandbox'].includes(raw.lorecodexSubMode) ? raw.lorecodexSubMode : 'semi',
         lorecodexManual: raw.lorecodexManual === true,
+        lorecodexLibrarian: raw.lorecodexLibrarian !== false,
         lorecodexTurns: clamp(raw.lorecodexTurns, 5, 1, 20),
         lorecodexInterludePace: ['relaxed', 'balanced', 'brisk'].includes(raw.lorecodexInterludePace) ? raw.lorecodexInterludePace : 'balanced',
         lorecodexUseEmbeddedWB: ['auto', 'off', 'supplement'].includes(raw.lorecodexUseEmbeddedWB) ? raw.lorecodexUseEmbeddedWB : 'auto',
