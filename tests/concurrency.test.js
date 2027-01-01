@@ -193,3 +193,44 @@ test('隔离：多模态保留图片和其他扩展内容，仅匹配完整冻�
     assert.deepEqual(payload.messages[0].content, source[0].content.slice(1)); assert.equal(source[0].content.length, 3);
     assert.equal(payload.prompt, '别的提示词'); assert.equal(stripOwnedInjection(Object.freeze({ prompt: 'OUR_PARTIAL' }), 'OUR_INJECTION'), false);
 });
+
+scenario('打开初月：切卡事件排队时接管已加载的新聊天，迟到通知不打断新任务', f => {
+    f.ctx.chatMetadata.integrity = 'old';
+    const old = new AbortController();
+    f.d.fill = { controller: old };
+    f.ctx.characters.push({ avatar: 'b.png' });
+    f.ctx.characterId = 1; f.ctx.chatId = 'B';
+    assert.equal(f.d.syncChatForOpen(), false);
+    f.ctx.chatMetadata = { ...f.ctx.chatMetadata };
+    assert.equal(f.d.syncChatForOpen(), false);
+    f.ctx.chatMetadata = {}; f.ctx.chat = [];
+    assert.equal(f.d.syncChatForOpen(), false);
+    f.ctx.chatMetadata.integrity = 'new';
+    assert.equal(f.d.syncChatForOpen(), false);
+    f.ctx.chat.push({ mes: '新卡开场白' });
+    assert.equal(f.d.chatLoading(), true);
+    assert.equal(f.d.syncChatForOpen(), true);
+    assert.equal(old.signal.aborted, true);
+    assert.equal(f.d.viewState().owner, 'character:b.png/B');
+    assert.deepEqual(f.ctx.chatMetadata, { integrity: 'new' });
+    assert.equal(f.d.state().eventPool.length, 0);
+    const next = new AbortController();
+    f.d.fill = { controller: next };
+    f.emit('CHAT_CHANGED', 'B');
+    assert.equal(next.signal.aborted, false);
+    assert.equal(f.s.eventPool.length, 1);
+});
+
+scenario('打开初月：完整替换元数据后重新绑定，独立存档仍在加载时保持等待', f => {
+    f.ctx.chatMetadata.integrity = 'same';
+    f.emit('CHAT_CHANGED', 'A');
+    f.ctx.chatMetadata = structuredClone(f.ctx.chatMetadata);
+    assert.equal(f.d.chatLoading(), true);
+    assert.equal(f.d.syncChatForOpen(), true);
+    assert.notEqual(f.d.viewState(), f.s);
+    assert.equal(f.d.viewState().eventPool.length, 1);
+    const session = f.d.archive.current(f.ctx);
+    session.loading = true;
+    assert.equal(f.d.syncChatForOpen(), false);
+    assert.equal(f.d.chatLoading(), true);
+});

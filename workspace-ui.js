@@ -422,8 +422,9 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     }
     const missingPreset = () => !tour.ready();
     const missingSetup = () => missingConnectionField(director.connection?.read()) || missingPreset();
+    const readyToOpen = () => !director.chatLoading() || director.syncChatForOpen?.();
     function open(name = 'chat') {
-        if (director.chatLoading()) return;
+        if (!readyToOpen()) return;
         if (!director.viewState()?.enabled) director.syncDoupoMode();
         const missing = missingConnectionField(director.connection?.read());
         const autoGuide = name !== 'logs' && tour.firstUse();
@@ -951,7 +952,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     };
     const launch = event => { const target = event.target.closest('[data-launch]'); if (target) open(target.dataset.launch); };
     const throwDice = () => {
-        if (director.chatLoading()) return;
+        if (!readyToOpen()) return;
         if (!director.viewState()?.enabled) director.syncDoupoMode();
         if (eventWindow.hidden && (tour.firstUse() || missingPreset())) open('settings');
         else if (eventWindow.hidden) showEvent();

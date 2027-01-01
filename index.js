@@ -41,7 +41,7 @@ function initializeSettings(ctx) {
     ctx.saveSettingsDebounced?.();
 }
 
-export function install(host = globalThis.SillyTavern, doc = globalThis.document) {
+export function install(host = globalThis.Luker ?? globalThis.SillyTavern, doc = globalThis.document) {
     if (!host?.getContext) throw new Error('随机事件导演需要标准 SillyTavern.getContext()');
     globalThis[INSTANCE_KEY]?.dispose();
     const context = () => host.getContext();
@@ -146,7 +146,8 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
         const current = context(), next = snapshot(current);
         const stored = current.chatMetadata?.[KEY], length = current.chat?.length;
         if (lastLoad && lastLoad.owner === next.owner && lastLoad.metadata === next.metadata
-            && lastLoad.stored === stored && lastLoad.length === length) {
+            && (lastLoad.opened || lastLoad.stored === stored) && lastLoad.length === length) {
+            lastLoad = { ...next, stored, length };
             if (!ui) refreshUI();
             return;
         }
@@ -156,8 +157,20 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
         director.switchChat();
         if (!ui) refreshUI();
     }
-    // APP_READY can precede the response to /api/chats/get. Only chat events
-    // may acknowledge a new owner or a replacement metadata object.
+    // Luker installs the new chat before awaiting CHAT_CHANGED listeners. A slow
+    // listener or a later metadata replacement can leave both launchers locked.
+    director.syncChatForOpen = () => {
+        const current = context(), { owner, metadata } = snapshot(current);
+        const previous = director.loadedChat;
+        if (!owner || !current.chat.length || typeof metadata.integrity !== 'string' || !metadata.integrity.trim()
+            || metadata === previous.metadata || director.archive.current(current)?.loading
+            || (owner !== previous.owner && metadata.integrity === previous.metadata?.integrity)) return false;
+        onChat();
+        // Opening can initialize the director state before the delayed notification.
+        lastLoad.opened = true;
+        return !director.chatLoading();
+    };
+    // APP_READY can precede the response to /api/chats/get.
     listen('APP_READY', () => {
         const current = context();
         if (!director.chatLoading(current)) initializeSettings(current);
@@ -373,6 +386,6 @@ export function install(host = globalThis.SillyTavern, doc = globalThis.document
     return instance;
 }
 
-if (globalThis.SillyTavern?.getContext && globalThis.document) {
+if ((globalThis.Luker ?? globalThis.SillyTavern)?.getContext && globalThis.document) {
     try { install(); } catch (e) { console.error('[随机事件导演] 加载失败；普通聊天不受影响', e); }
 }
