@@ -1,4 +1,4 @@
-import { Director, uuid, KEY, DEFAULT_SETTINGS_KEY, hasV3Data, chatIdentity } from './engine.js';
+import { Director, uuid, KEY, DEFAULT_SETTINGS_KEY, hasV3Data, chatIdentity, findAutoRewriteAPI, isRewriteFallbackGeneration } from './engine.js';
 import { PresetLibrary } from './presets.js';
 import { HeaderLibrary } from './headers.js';
 import { ConnectionSettings } from './connections.js';
@@ -170,8 +170,11 @@ export function install(host = globalThis.Luker ?? globalThis.SillyTavern, doc =
         lastLoad.opened = true;
         return !director.chatLoading();
     };
+    const ensureRewriteSubscription = () => director.ensureRewriteSubscription();
+    ensureRewriteSubscription();
     // APP_READY can precede the response to /api/chats/get.
     listen('APP_READY', () => {
+        ensureRewriteSubscription();
         const current = context();
         if (!director.chatLoading(current)) initializeSettings(current);
         if (!ui) refreshUI();
@@ -182,7 +185,12 @@ export function install(host = globalThis.Luker ?? globalThis.SillyTavern, doc =
     // Slash commands end before the host shows its stop button, so they do not
     // necessarily emit GENERATION_ENDED. Previews still start at the first hook.
     function startGeneration(type, options, dryRun) {
+        const rewriteApi = ensureRewriteSubscription() || findAutoRewriteAPI();
         if (dryRun || !active() || context().onlineStatus === 'no_connection') return;
+        if (isRewriteFallbackGeneration(context(), type, options, rewriteApi)) {
+            director.trace('重写回退隔离', 'skip', '检测到非同楼回退重写请求，保持原事件上下文，不作为新一轮发言处理。', { generationType: type });
+            return;
+        }
         director.start(type, options); rearmOutgoing(); refreshUI();
     }
     listen('GENERATION_STARTED', (...args) => {
@@ -190,8 +198,8 @@ export function install(host = globalThis.Luker ?? globalThis.SillyTavern, doc =
     });
     listen('GENERATION_AFTER_COMMANDS', startGeneration);
     listen('GENERATION_STOPPED', (...args) => { if (!active()) return; director.stop(false, eventGenerationType(args)); refreshUI(); });
-    listen('GENERATION_ENDED', (...args) => { if (!active()) return; director.end(eventGenerationType(args)); refreshUI(); });
-    listen('MESSAGE_RECEIVED', (...args) => active() && director.receive(...args));
+    listen('GENERATION_ENDED', (...args) => { ensureRewriteSubscription(); if (!active()) return; director.end(eventGenerationType(args)); refreshUI(); });
+    listen('MESSAGE_RECEIVED', (...args) => { ensureRewriteSubscription(); return active() && director.receive(...args); });
     listen('MESSAGE_EDITED', id => active() && director.invalidate('edit', id));
     listen('MESSAGE_DELETED', (length, details) => active() && director.invalidate('delete', length, details));
     listen('MESSAGE_SWIPED', id => active() && director.invalidate('swipe', id));
@@ -219,8 +227,30 @@ export function install(host = globalThis.Luker ?? globalThis.SillyTavern, doc =
     function observeRequest(payload, dryRun, stage, final = false) {
         if (isSecondaryPayload(payload)) return;
         if (dryRun || payload?.dryRun === true) return;
+        const currentCtx = context();
         const state = director.viewState(), run = director.run;
-        const live = state?.enabled && run && run.owner === state.owner && run.metadata === context().chatMetadata;
+        const live = state?.enabled && run && run.owner === state.owner && run.metadata === currentCtx.chatMetadata;
+        const rewriteApi = ensureRewriteSubscription() || findAutoRewriteAPI();
+        const deferred = director.activeDeferredRewrite(currentCtx, state);
+        const runActive = Boolean(live && !run.completed && !run.stopped);
+        if (state?.enabled && !runActive && deferred
+            && (rewriteApi?.getActiveJob?.()?.inplace === false || Boolean(currentCtx.chat?.at?.(-1)?.extra?.auto_rewrite_temporary))
+            && (!requestGenerationType(payload) || requestGenerationType(payload) === 'normal')
+            && Array.isArray(payload?.messages)) {
+            const fallbackInjection = state.cycles?.[deferred.cycleKey]?.injection || '';
+            if (final && fallbackInjection) {
+                if (state.forceInjection) forcePayload(payload, fallbackInjection);
+                else if (state.outgoingInjection) {
+                    const result = placeEventInMessages(payload.messages, fallbackInjection, {
+                        allowUser: true, mode: state.injectionMode });
+                    if (result.changed) payload.messages = result.messages;
+                }
+                director.trace('重写回退注入保持', 'info', '已在非同楼回退重写请求中保持同一事件上下文。', {
+                    characters: fallbackInjection.length,
+                });
+            }
+            return;
+        }
         const main = live && matchesMainType(run,payload);
         if (state?.forceInjection && main && !final && Array.isArray(payload?.prompt)) {
             for (const row of payload.prompt) if (row && typeof row === 'object') mainRequests.set(row,run);

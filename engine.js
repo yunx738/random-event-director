@@ -3,11 +3,31 @@ import { StoryRefinement } from './story-refinement.js';
 import { requestAI, checked, reports } from './ai-output.js';
 import { rememberScene } from './pool-capacity.js';
 import { rememberInspiration } from './inspiration.js';
-import { activeTrack, prepareTrack, endingPrompt, validFloor, recordFloor, readEnding, progressLength, MIN_PROGRESS_LENGTH } from './event-progress.js';
+import { activeTrack, prepareTrack, endingPrompt, validFloor, recordFloor, readEnding, progressLength, MIN_PROGRESS_LENGTH, peekAndStripDraftEndToken, stripTokenOutsidePre, stampEnding } from './event-progress.js';
 import { reading, requestReading, learnReading, hasNarrativeContent, bookHistoryEnd, hasPoolReply } from './story-text.js';
 import { trimPromptHistory } from './main-prompt.js';
 import { chatIdentity } from './chat-identity.js';
 import { KEY, floorMarker, bindReply, markInterrupted, clearEnding, clearOldTurnMarkers, turnAnchor } from './floor-markers.js';
+
+const AUTO_REWRITE_API_SYMBOL = Symbol.for('st.auto-rewrite.api.v1');
+export function findAutoRewriteAPI() {
+    const roots = [globalThis];
+    try { if (typeof window !== 'undefined' && window && !roots.includes(window)) roots.push(window); } catch { /* ignore */ }
+    try { if (typeof window !== 'undefined' && window?.parent && window.parent !== window && !roots.includes(window.parent)) roots.push(window.parent); } catch { /* ignore */ }
+    for (const root of roots) {
+        const api = root?.AutoRewriteAPI ?? root?.[AUTO_REWRITE_API_SYMBOL];
+        if (api && typeof api === 'object') return api;
+    }
+    return null;
+}
+
+export function isRewriteFallbackGeneration(ctx, type, options, rewriteApi = findAutoRewriteAPI()) {
+    const job = rewriteApi?.getActiveJob?.();
+    if (job && job.inplace === false && options?.automatic_trigger === true) return true;
+    const tail = ctx?.chat?.at?.(-1);
+    if (tail?.extra?.auto_rewrite_temporary && (options?.automatic_trigger === true || job?.inplace === false)) return true;
+    return false;
+}
 import { saveChatState, persistReply } from './chat-writes.js';
 import { inheritDefaultCopy } from './preset-adaptation.js';
 export { chatIdentity, KEY };
@@ -203,10 +223,211 @@ export class Director {
         Object.assign(this, { context, request, inject, persist, changed, log, rng, makeId, now, defer, presets, headers, connection, diagnostics });
         this.run = null; this.busy = false; this.fill = null; this.epoch = 0; this.disposed = false;
         this.backgroundStarts = []; this.runAbortCleanup = null;
+        this.deferredRewrite = null; this._rewriteApi = null; this._rewriteUnsub = null;
         this.mainPromptSnapshots = new WeakMap();
         this.preparations = new Preparations(this);
         this.story = new StoryMode(this);
         this.lorecodex = new LoreCodexMode(this);
+        this.ensureRewriteSubscription();
+    }
+    ensureRewriteSubscription() {
+        if (this.disposed) return null;
+        const api = findAutoRewriteAPI();
+        if (!api) return null;
+        if (api === this._rewriteApi && this._rewriteUnsub) return api;
+        if (this._rewriteUnsub) {
+            try { this._rewriteUnsub(); } catch { /* ignore */ }
+            this._rewriteUnsub = null;
+        }
+        this._rewriteApi = api;
+        if (typeof api.subscribe === 'function') {
+            try {
+                const unsub = api.subscribe(payload => {
+                    if (this.disposed || !payload || typeof payload !== 'object') return;
+                    try {
+                        if (payload.settled) this.onRewriteSettled(payload.settled);
+                        else if (payload.failed) this.onRewriteFailed(payload.failed);
+                        else if (payload.cancelled) this.onRewriteFailed({ ...payload.cancelled, cancelled: true });
+                    } catch {
+                        this.trace('重写回调异常', 'warn', '处理正文重写状态回调时出现异常，保留当前事件进度。');
+                    }
+                });
+                this._rewriteUnsub = typeof unsub === 'function' ? unsub : () => {};
+            } catch {
+                this._rewriteUnsub = null;
+            }
+        }
+        return api;
+    }
+    activeDeferredRewrite(ctx = this.context(), s = this.state(ctx)) {
+        const d = this.deferredRewrite;
+        if (!d || !s || d.owner !== s.owner || d.metadata !== ctx.chatMetadata) return null;
+        return d;
+    }
+    findFrozenRewriteCycleKey(s, floor) {
+        if (!s?.cycles || !Number.isInteger(floor)) return null;
+        return Object.keys(s.cycles).find(k => {
+            const c = s.cycles[k];
+            return c && c.status === 'pending' && c.frozenByRewriteFail && c.failedFloor === floor;
+        }) || null;
+    }
+    onRewriteSettled(settled) {
+        if (this.disposed || !settled || typeof settled !== 'object') return false;
+        const index = Number(settled.index);
+        if (!Number.isInteger(index) || index < 0) return false;
+        if (settled.stopped === true) {
+            return this.onRewriteFailed({ ...settled, index, reason: settled.reason || 'user_stopped' });
+        }
+        const ctx = this.context(), s = this.state(ctx);
+        if (!s?.enabled) return false;
+        const existing = this.activeDeferredRewrite(ctx, s);
+        const deferred = existing && existing.id === index ? existing : null;
+        const frozenKey = !deferred ? this.findFrozenRewriteCycleKey(s, index) : null;
+        if (!deferred && !frozenKey) {
+            if (s.lastEventTurn?.id === index && index === ctx.chat.length - 1 && validFloor(ctx.chat[index], true)) {
+                return this.replayTurn(ctx, s, ctx.chat[index], index, false);
+            }
+            return false;
+        }
+        if (deferred) this.deferredRewrite = null;
+        const cycleKey = deferred?.cycleKey || frozenKey;
+        const cycle = cycleKey ? s.cycles[cycleKey] : null;
+        const finalMsg = ctx.chat?.[index];
+        if (!finalMsg || finalMsg.is_user || finalMsg.is_system) {
+            this.trace('重写定稿跳过', 'warn', '未找到对应的重写终稿楼层，本轮暂不推进。', { floor: index });
+            return false;
+        }
+        const track = activeTrack(s);
+        const finalHasToken = track?.endToken ? peekAndStripDraftEndToken(finalMsg, track) : false;
+        if (track?.endToken && Array.isArray(finalMsg.swipes)) {
+            for (let i = 0; i < finalMsg.swipes.length; i++) {
+                if (i !== finalMsg.swipe_id && typeof finalMsg.swipes[i] === 'string') {
+                    finalMsg.swipes[i] = stripTokenOutsidePre(finalMsg.swipes[i], track.endToken);
+                }
+            }
+        }
+        const hadToken = Boolean(finalHasToken || deferred?.draftHadEndToken || deferred?.rewriteHadEndToken || cycle?.draftHadEndToken || cycle?.rewriteHadEndToken);
+        if (!hasNarrativeContent(finalMsg)) {
+            this.trace('重写定稿跳过', 'skip', '重写终稿没有有效正文，不计入推进。', { floor: index });
+            if (finalHasToken) this.save(ctx, s, { messages: true });
+            this.changed();
+            return false;
+        }
+        if (track && progressLength(finalMsg) < MIN_PROGRESS_LENGTH) {
+            if (cycle && cycle.status !== 'consumed') {
+                cycle.skipRecovery = true;
+                cycle.frozenByRewriteFail = true;
+                cycle.failedFloor = index;
+                if (hadToken) cycle.draftHadEndToken = true;
+            }
+            track.stoppedFloor = Math.max(track.nextFloor ?? 0, index);
+            this.trace('重写定稿跳过', 'skip', '重写终稿不足 500 字，暂不推进事件与进度。', { floor: index, characters: progressLength(finalMsg) });
+            this.save(ctx, s, finalHasToken ? { messages: true } : undefined);
+            this.changed();
+            return false;
+        }
+        if (track && track.stoppedFloor != null && track.stoppedFloor <= index) {
+            delete track.stoppedFloor;
+        }
+        if (cycle) {
+            delete cycle.frozenByRewriteFail;
+            delete cycle.failedFloor;
+            cycle.skipRecovery = false;
+        }
+        const replay = Boolean(deferred && REPLAY.has(deferred.type));
+        const resolvedKey = cycleKey || this.makeId();
+        bindReply(finalMsg, resolvedKey, !finalMsg.gen_finished);
+        if (cycle && cycle.status !== 'consumed') {
+            if (!replay) delete s.lastEventTurn;
+            if (!s.storyMode && !s.lorecodexMode && (!replay || cycle.event)) {
+                delete s.nextDecision;
+                if (!s.pendingEvent || s.pendingEvent.confirmed || cycle.event) {
+                    if (!s.progression?.awaitingNext && (this.fill?.kind === 'pool')) this.cancelFill();
+                    this.invalidatePool(s);
+                }
+            }
+            cycle.status = 'consumed';
+            delete cycle.draftHadEndToken;
+            delete cycle.rewriteHadEndToken;
+            if (cycle.fixedRound && s.fixedRoundEnabled && cycle.fixedInterval === s.fixedRoundInterval) {
+                s.fixedRoundProgress = (s.fixedRoundProgress + 1) % s.fixedRoundInterval;
+            }
+            if (cycle.event) {
+                cycle.event.status = 'consumed';
+                if (!cycle.event.majorContinuation && !cycle.event.progressionContinuation && !cycle.event.storyContinuation && !cycle.event.lorecodexContinuation) {
+                    s.recentEvent = { ...cycle.event };
+                }
+            }
+            this.consumeGuide(s, cycle);
+            if (s.pendingEvent?.cycleKey === cycleKey && (!s.progressionMode
+                || (s.pendingEvent.confirmed && s.pendingEvent.event.id === cycle.event?.id))) {
+                s.pendingEvent = null;
+            }
+            if (s.lorecodexMode && !s.lorecodexEpisode && !replay) {
+                this.lorecodex.onBlankTurnCompleted(ctx, s, finalMsg, index, resolvedKey);
+            }
+            this.advanceTrack(ctx, s, cycle, finalMsg, index, resolvedKey, true, null, hadToken ? { forceMarker: true } : null);
+        }
+        if (this.diagnosticRun) this.diagnosticRun.consumed = true;
+        this.trace('重写定稿结算', 'success', '正文重写已完成，已按终稿一次性结算本轮事件与进度。', {
+            floor: index, effectiveMarker: hadToken, cycleKey: resolvedKey,
+        });
+        this.clear();
+        this.busy = false;
+        this.save(ctx, s, { messages: true });
+        const activeRun = this.run && this.run.metadata === ctx.chatMetadata && !this.run.stopped ? this.run : null;
+        if (activeRun) {
+            this.prepareAfterReply(activeRun);
+        } else {
+            const epoch = this.epoch;
+            this.defer(() => {
+                if (this.disposed || this.epoch !== epoch || this.context().chatMetadata !== ctx.chatMetadata) return;
+                if (this.requireSetup && !this.requireSetup()) return;
+                const liveState = this.state();
+                if (liveState?.discussion.guide && !liveState.pendingEvent && !this.refillBlocked(liveState, 'pool', 'story', 'lorecodex', 'instant', 'guide')) {
+                    void this.discussion?.prepareGuide();
+                } else if (liveState?.enabled) void this.refill();
+            });
+        }
+        this.changed();
+        return true;
+    }
+    onRewriteFailed(failed = {}) {
+        if (this.disposed) return false;
+        const ctx = this.context(), s = this.state(ctx);
+        const rawIndex = failed?.index != null ? Number(failed.index) : NaN;
+        const d = this.deferredRewrite;
+        if (!d) return false;
+        if (s && (d.owner !== s.owner || d.metadata !== ctx.chatMetadata)) return false;
+        if (Number.isInteger(rawIndex) && d.id !== rawIndex) return false;
+        this.deferredRewrite = null;
+        if (!s?.enabled) { this.changed(); return true; }
+        const cycle = d.cycleKey ? s.cycles[d.cycleKey] : null;
+        if (cycle && cycle.status !== 'consumed') {
+            cycle.status = 'pending';
+            cycle.skipRecovery = true;
+            cycle.frozenByRewriteFail = true;
+            cycle.failedFloor = d.id;
+            if (d.draftHadEndToken) cycle.draftHadEndToken = true;
+            if (d.rewriteHadEndToken) cycle.rewriteHadEndToken = true;
+        }
+        const track = activeTrack(s);
+        if (track) {
+            track.stoppedFloor = Math.max(track.nextFloor ?? 0, d.id);
+        }
+        const msg = ctx.chat?.[d.id];
+        const stripped = msg && track?.endToken ? peekAndStripDraftEndToken(msg, track) : false;
+        this.clear();
+        this.busy = false;
+        this.trace('重写未完成', 'warn', '正文重写未完成，本轮暂不推进事件与进度。', {
+            floor: d.id,
+            reason: failed?.reason || (failed?.cancelled ? 'cancelled' : 'rewrite_failed'),
+            cancelled: Boolean(failed?.cancelled),
+            stopped: failed?.reason === 'user_stopped' || failed?.stopped === true,
+        });
+        this.save(ctx, s, stripped ? { messages: true } : undefined);
+        this.changed();
+        return true;
     }
     // Rendering must not initialise metadata, migrate turns or bind a preset.
     viewState(ctx = this.context()) {
@@ -712,7 +933,7 @@ export class Director {
         this.trace('推进起点', 'info', track.ending === 'smart' ? '智能判断收尾' : '定回合收尾',
             { startFloor: track.startFloor, duration: track.duration });
     }
-    advanceTrack(ctx, s, cycle, message, id, key, ended = false, evaluated = null) {
+    advanceTrack(ctx, s, cycle, message, id, key, ended = false, evaluated = null, options = null) {
         const t = activeTrack(s);
         if (!t || !(cycle.storyId === t.id || cycle.lorecodexId === t.id || cycle.majorId === t.id ||
             (cycle.progressionId === t.id && cycle.progressionStage === t.stageIndex))) return;
@@ -720,7 +941,7 @@ export class Director {
         const before = evaluated?.before ?? structuredClone({ ...t, previousPool: undefined });
         const lorecodexBefore = evaluated?.lorecodexBefore ?? (slot === 'lorecodexEpisode' ? this.lorecodex.snapshotBeforeTurn(s, id, key) : null);
         const previous = s.lastEventTurn;
-        const result = evaluated?.result ?? recordFloor(t, id, message, key, ended);
+        const result = evaluated?.result ?? recordFloor(t, id, message, key, ended, options);
         if (!result) {
             this.trace('推进计数', 'skip', '该楼层已记入本段，或楼层位置早于本段起点。', { replyFloor: id, startFloor: t.startFloor });
             return;
@@ -808,12 +1029,16 @@ export class Director {
     restoreTrack(messageId, notified = false, beforeReply = false) {
         const ctx = this.context(), s = this.state(ctx), t = activeTrack(s);
         if (!s?.enabled || !t || (this.busy && !notified && !beforeReply)) return false;
+        const deferred = this.activeDeferredRewrite(ctx, s);
+        const rewriteApi = this._rewriteApi || findAutoRewriteAPI();
         let changed = false;
         const stages = s.cycles;
         const matches = c => c && (c.storyId === t.id || c.lorecodexId === t.id || c.majorId === t.id ||
             (c.progressionId === t.id && c.progressionStage === t.stageIndex));
         for (let i = t.nextFloor; i < (messageId == null ? ctx.chat.length : messageId + 1); i++) {
             if (i < t.nextFloor) continue;
+            if (deferred && i >= deferred.id) continue;
+            if (rewriteApi?.shouldDeferPostReply?.(i, { untilSettled: true }) === true) continue;
             if (i >= (t.stoppedFloor ?? Infinity) && !ctx.chat.slice(t.stoppedFloor, i).some(row => row.is_user && !row.is_system)) continue;
             const m = ctx.chat[i];
             const confirmed = (notified && i === messageId) || floorMarker(m)?.confirmedFloor === true;
@@ -823,7 +1048,7 @@ export class Director {
             const key = floorMarker(m)?.cycleKey || floorMarker(ctx.chat[anchor])?.anchorId
                 || Object.keys(stages).find(k => stages[k].floorStart === i && matches(stages[k]));
             const c = stages[key];
-            if (c && (!c.event || !matches(c) || c.skipRecovery || c.status === 'consumed')) continue;
+            if (c && (!c.event || !matches(c) || c.skipRecovery || c.frozenByRewriteFail || c.status === 'consumed')) continue;
             if (!c && (!t.turns || (!confirmed && !ctx.chat[anchor]?.is_user))) continue;
             const floorKey = key || this.makeId();
             bindReply(m, floorKey, !m.gen_finished && confirmed);
@@ -1134,6 +1359,11 @@ export class Director {
     }
     start(type = 'normal', options = {}, dryRun = false) {
         if (dryRun) { this.trace('提示词预览', 'skip', '酒馆正在预览提示词；预览不抽取事件，也不运行本插件的注入步骤。', {}, undefined, ''); return; }
+        const rewriteApi = this.ensureRewriteSubscription() || findAutoRewriteAPI();
+        if (isRewriteFallbackGeneration(this.context(), type, options, rewriteApi)) {
+            this.trace('重写回退隔离', 'skip', '检测到非同楼回退重写请求，保持原事件上下文，不作为新一轮发言处理。', { generationType: type });
+            return;
+        }
         if (!ALLOWED.has(type)) {
             this.backgroundStarts.push(type);
             this.background(type); return;
@@ -1145,6 +1375,13 @@ export class Director {
             this.trace('并发保护', 'warn', this.state()?.forceInjection
                 ? '已有主回合时再次收到正文开始通知；强制模式继续注入同一事件，实际请求次数请结合传输日志判断。'
                 : '已有主回合时又收到正文生成开始；无法区分两次请求，保留事件，不重新抽取或强制消费。'); return;
+        }
+        if (this.deferredRewrite && type === 'normal') {
+            const d = this.deferredRewrite;
+            const stillDeferring = rewriteApi?.shouldDeferPostReply?.(d.id, { untilSettled: true }) === true;
+            if (!stillDeferring) {
+                this.onRewriteFailed({ index: d.id, reason: 'stale_unsettled' });
+            }
         }
         this.runAbortCleanup?.(); this.runAbortCleanup = null;
         this.diagnosticRun = { id: this.diagnostics?.begin() || '', eligible: false, intercepted: false, observed: false, injected: false, consumed: false };
@@ -1167,9 +1404,23 @@ export class Director {
             ? !turn.finished && turn.id === ctx.chat.length - 1
             : ['regenerate','swipe'].includes(type) && (turn.id === ctx.chat.length - 1 ||
                 (turn.id === ctx.chat.length && last?.is_user))) ? turn : null;
-        const replayKey = repeat?.key || (REPLAY.has(type) && !last?.is_user ? last?.extra?.[KEY]?.cycleKey : null);
-        this.run = s?.enabled ? { type, owner: s.owner, metadata: ctx.chatMetadata, replayKey, repeat, signal: options.signal,
+        const deferred = this.activeDeferredRewrite(ctx, s);
+        const deferredSwipe = Boolean(deferred && REPLAY.has(type) && deferred.id === ctx.chat.length - 1);
+        const frozenFloor = !deferred && REPLAY.has(type) && !last?.is_user ? ctx.chat.length - 1 : null;
+        const frozenKey = frozenFloor != null ? this.findFrozenRewriteCycleKey(s, frozenFloor) : null;
+        if (frozenKey) {
+            const isRewriteJob = rewriteApi?.shouldDeferPostReply?.(frozenFloor, { untilSettled: true }) === true
+                || Boolean(rewriteApi?.getActiveJob?.());
+            if (!isRewriteJob && s.cycles[frozenKey]) {
+                delete s.cycles[frozenKey].draftHadEndToken;
+                delete s.cycles[frozenKey].rewriteHadEndToken;
+            }
+        }
+        const replayKey = deferredSwipe ? (deferred.cycleKey || repeat?.key || null)
+            : (repeat?.key || frozenKey || (REPLAY.has(type) && !last?.is_user ? last?.extra?.[KEY]?.cycleKey : null));
+        this.run = s?.enabled ? { type, owner: s.owner, metadata: ctx.chatMetadata, replayKey, repeat: deferredSwipe ? null : repeat, signal: options.signal,
             stopped: false, cycleKey: null, injected: false, completed: false, overlapped: this.backgroundStarts.length > 0,
+            deferredRewriteTarget: deferredSwipe ? deferred.id : null,
             initialLength: ctx.chat.length, initialLast: last, initialText: last?.mes, initialFinish: last?.gen_finished, initialSwipe: last?.swipe_id,
             requestStatus: 'unknown', transportPending: 0, transportSucceeded: false, initialProcessor: stream,
             initialStreamStopped: !!(stream?.isStopped || stream?.abortController?.signal.aborted),
@@ -1338,11 +1589,15 @@ export class Director {
                 const tail = ctx.chat.at(-1);
                 const replaceEmpty = REPLAY.has(type) && cycle.floorStart === ctx.chat.length - 1
                     && tail && !tail.is_user && !tail.is_system && (!validFloor(tail) || progressLength(tail) < MIN_PROGRESS_LENGTH);
-                cycle.floorStart = ctx.chat.length - Number(replaceEmpty);
-                if (REPLAY.has(type) && !track.floors.length && cycle.floorStart < track.nextFloor) {
-                    track.startFloor = track.nextFloor = cycle.floorStart;
+                if (run.deferredRewriteTarget != null) {
+                    cycle.floorStart = run.deferredRewriteTarget;
+                } else {
+                    cycle.floorStart = ctx.chat.length - Number(replaceEmpty);
+                    if (REPLAY.has(type) && !track.floors.length && cycle.floorStart < track.nextFloor) {
+                        track.startFloor = track.nextFloor = cycle.floorStart;
+                    }
+                    cycle.skipRecovery = false;
                 }
-                cycle.skipRecovery = false;
                 cycle.injection = this.eventInjection(cycle.event, s, ctx);
                 cycle.closing = (track.stageIndex !== 0 || !!track.event?.danger) && track.turns + 1 >= track.duration;
                 this.trace('收尾提示', 'info', cycle.closing ? (track.ending === 'smart' ? '本轮已加入建议收尾提示。' : '本轮已加入定回合收尾提示。') : '本轮正常推进。', { closing: cycle.closing });
@@ -1359,9 +1614,14 @@ export class Director {
         const run = this.run;
         const live = run && !run.stopped && !run.completed && !run.signal?.aborted
             && run.owner === s.owner && run.metadata === ctx.chatMetadata;
-        const cycle = live ? s.cycles[run.cycleKey] : null;
+        const deferred = this.activeDeferredRewrite(ctx, s);
+        const rewriteApi = this._rewriteApi || findAutoRewriteAPI();
+        const fallbackDeferred = !live && deferred && (rewriteApi?.getActiveJob?.()?.inplace === false
+            || Boolean(ctx.chat?.at?.(-1)?.extra?.auto_rewrite_temporary))
+            ? s.cycles?.[deferred.cycleKey] : null;
+        const cycle = live ? s.cycles[run.cycleKey] : (fallbackDeferred || null);
         const pending = s.pendingEvent && (!s.progressionMode || s.pendingEvent.confirmed) ? s.pendingEvent : null;
-        const current = cycle?.event && (cycle.status !== 'consumed' || REPLAY.has(run.type)) ? cycle : pending
+        const current = cycle?.event && (cycle.status !== 'consumed' || (live && REPLAY.has(run.type))) ? cycle : pending
             || (s.storyEpisode ? { event: s.storyEpisode.event, injection: this.eventInjection({ storyContinuation: true }, s, ctx) } : null)
             || (s.lorecodexEpisode ? { event: s.lorecodexEpisode.event, injection: this.eventInjection({ lorecodexContinuation: true }, s, ctx) } : null)
             || (s.progression?.started && !s.progression.awaitingNext ? { event: progressionTurnEvent(s.progression), injection: this.eventInjection(progressionTurnEvent(s.progression), s, ctx) } : null)
@@ -1428,11 +1688,15 @@ export class Director {
         }
     }
     receive(messageId, type) {
+        const rewriteApi = this.ensureRewriteSubscription() || findAutoRewriteAPI();
         const ctx = this.context(), s = this.state(ctx), run = this.run;
+        const id = Number(messageId);
+        const deferRewrite = Number.isInteger(id) && rewriteApi?.shouldDeferPostReply?.(id, { untilSettled: true }) === true;
         // A non-streaming continuation is saved as one final replacement.
         if (type === 'appendFinal' && ['continue', 'append'].includes(run?.type)) type = run.type;
         if (s?.enabled && (!run || run.completed) && (!type || ALLOWED.has(type))) {
-            this.restoreTrack(Number(messageId), true);
+            if (deferRewrite) return;
+            this.restoreTrack(id, true);
             return;
         }
         if (!s?.enabled || !run || run.completed || run.stopped || run.signal?.aborted || run.owner !== s.owner
@@ -1448,8 +1712,48 @@ export class Director {
         if (floorMarker(m)?.interrupted && validFloor(m, run.ended)) markInterrupted(m, false);
         const c = s.cycles[run.cycleKey];
         const track = activeTrack(s);
-        const id = Number(messageId);
         const replay = REPLAY.has(run.type);
+        if (deferRewrite && m && !m.is_user && !m.is_system && hasNarrativeContent(m)) {
+            if (run.repeat && run.repeat.id === id) {
+                run.completed = true;
+                this.clear();
+                this.busy = false;
+                this.trace('等待重写定稿', 'info', '手动重写进行中，暂缓重新评估本轮事件状态。', { floor: id });
+                return;
+            }
+            const existing = this.activeDeferredRewrite(ctx, s);
+            const matched = existing && existing.id === id ? existing : null;
+            const isRewriteSwipe = Boolean(matched && replay);
+            const hadToken = track?.endToken ? peekAndStripDraftEndToken(m, track) : false;
+            const draftHadEndToken = isRewriteSwipe ? Boolean(matched.draftHadEndToken) : Boolean(matched?.draftHadEndToken || hadToken);
+            const rewriteHadEndToken = isRewriteSwipe ? Boolean(matched.rewriteHadEndToken || hadToken) : Boolean(matched?.rewriteHadEndToken);
+            const cycleKey = run.cycleKey || matched?.cycleKey || s.pendingEvent?.cycleKey || floorMarker(m)?.cycleKey || null;
+            const cycleObj = cycleKey ? s.cycles[cycleKey] : null;
+            if (cycleObj) {
+                if (draftHadEndToken) cycleObj.draftHadEndToken = true;
+                if (rewriteHadEndToken) cycleObj.rewriteHadEndToken = true;
+            }
+            this.deferredRewrite = {
+                id,
+                owner: s.owner,
+                metadata: ctx.chatMetadata,
+                cycleKey,
+                type: matched?.type || run.type,
+                trackId: track?.id || matched?.trackId || null,
+                draftHadEndToken,
+                rewriteHadEndToken,
+                confirmedByEnd: Boolean(matched?.confirmedByEnd || run.ended || m.gen_finished),
+                initialAt: matched?.initialAt || this.now(),
+            };
+            run.completed = true;
+            this.clear();
+            this.busy = false;
+            this.trace('等待重写定稿', 'info', '检测到正文即将或正在自动重写，暂缓本轮事件结算与进度推进。', {
+                floor: id, draftHadEndToken, rewriteHadEndToken, cycleKey,
+            });
+            this.save(ctx, s, hadToken ? { messages: true } : undefined);
+            return;
+        }
         if (s.storyMode && id > 0 && id === ctx.chat.length - 1 && validFloor(m,run.ended))
             this.story.confirmBranches(run,m);
         if (replay && id > 0 && id === ctx.chat.length - 1 && validFloor(m, run.ended)
@@ -1531,6 +1835,10 @@ export class Director {
                 }
             }
             c.status = 'consumed';
+            delete c.frozenByRewriteFail;
+            delete c.failedFloor;
+            delete c.draftHadEndToken;
+            delete c.rewriteHadEndToken;
             if (c.fixedRound && s.fixedRoundEnabled && c.fixedInterval === s.fixedRoundInterval) {
                 s.fixedRoundProgress = (s.fixedRoundProgress + 1) % s.fixedRoundInterval;
             }
@@ -1554,10 +1862,12 @@ export class Director {
         this.prepareAfterReply(run);
     }
     prepareAfterReply(run) {
+        if (this.deferredRewrite && this.deferredRewrite.metadata === run.metadata) return;
         const epoch = this.epoch;
         this.defer(() => {
             if (this.disposed || this.run !== run || run.stopped || this.epoch !== epoch
                 || this.context().chatMetadata !== run.metadata) return;
+            if (this.deferredRewrite && this.deferredRewrite.metadata === run.metadata) return;
             // MESSAGE_RECEIVED can precede GENERATION_ENDED. The queue waits for the host.
             if (this.requireSetup && !this.requireSetup()) return;
             const s = this.state();
@@ -1596,6 +1906,26 @@ export class Director {
         return true;
     }
     end(type) {
+        const rewriteApi = this.ensureRewriteSubscription() || findAutoRewriteAPI();
+        const endCtx = this.context(), endState = this.state(endCtx);
+        const tailIndex = endCtx.chat.length - 1;
+        const activeDeferred = this.activeDeferredRewrite(endCtx, endState);
+        const tailDeferred = tailIndex >= 0 && rewriteApi?.shouldDeferPostReply?.(tailIndex, { untilSettled: true }) === true;
+        if (activeDeferred) {
+            if (!type || ALLOWED.has(type)) {
+                this.clear();
+                this.busy = false;
+                return;
+            }
+        } else if (tailDeferred && (!type || ALLOWED.has(type))) {
+            if (this.run && !this.run.completed && !this.run.stopped) {
+                this.run.ended = true;
+                this.receive(tailIndex, this.run.type);
+            }
+            this.clear();
+            this.busy = false;
+            return;
+        }
         if ((!this.run || this.run.completed) && (!type || ALLOWED.has(type))) {
             this.restoreTrack();
         }
@@ -1678,6 +2008,7 @@ export class Director {
         this.trace('切换聊天', 'info', '切换聊天，取消旧请求并清除当前隐藏提示词。', {}, undefined, '');
         this.discussion?.cancel();
         this.runAbortCleanup?.(); this.runAbortCleanup = null; this.backgroundStarts.length = 0;
+        this.deferredRewrite = null;
         this.cancelFill(); this.clear(); this.run = null; this.busy = false;
         this.previewState = null;
         this.archive?.enter(this.context());
@@ -1689,6 +2020,23 @@ export class Director {
     invalidate(reason, messageId, details) {
         const ctx = this.context(), s = this.state(ctx);
         if (!s?.enabled) return;
+        const deferred = this.activeDeferredRewrite(ctx, s);
+        if (reason === 'delete' && deferred) {
+            const deletedPos = details?.deletedFromIndex ?? (messageId == null ? NaN : Number(messageId));
+            if (Number.isInteger(deletedPos) && deletedPos > deferred.id) {
+                this.trace('重写折叠删除忽略', 'skip', '忽略重写折叠清理的尾部临时楼层删除，保留本轮等待中的事件状态。', {
+                    targetFloor: deferred.id, deletedPos,
+                });
+                return;
+            }
+            if (Number.isInteger(deletedPos) && deletedPos <= deferred.id) {
+                this.deferredRewrite = null;
+            }
+        }
+        if (reason === 'swipe' && deferred && Number(messageId) === deferred.id) {
+            this.trace('等待重写定稿', 'skip', '重写目标楼层切换中，等待重写定稿回调后再结算。', { floor: deferred.id });
+            return;
+        }
         if (reason === 'swipe-delete') {
             // The selected body can still be the deleted swipe here. Both hosts
             // notify MESSAGE_SWIPED after the replacement has been applied.
@@ -2016,7 +2364,7 @@ export class Director {
             this.changed();
         }
     }
-    dispose() { this.disposed = true; this.runAbortCleanup?.(); this.runAbortCleanup = null; this.discussion?.cancel(); this.cancelFill(); this.clear(); this.run = null; this.mainPromptSnapshots = new WeakMap(); this.lorecodex?.unmountBridge?.(); }
+    dispose() { this.disposed = true; this.runAbortCleanup?.(); this.runAbortCleanup = null; if (this._rewriteUnsub) { try { this._rewriteUnsub(); } catch { /* ignore */ } this._rewriteUnsub = null; } this._rewriteApi = null; this.deferredRewrite = null; this.discussion?.cancel(); this.cancelFill(); this.clear(); this.run = null; this.mainPromptSnapshots = new WeakMap(); this.lorecodex?.unmountBridge?.(); }
 }
 import { activePreset, generatorText, injectionText, normalizePreset, STORY_PRESET, LORECODEX_PRESET } from './presets.js';
 import { crisisRule, removeUnusedCrises, addPlotBrief } from './crises.js';

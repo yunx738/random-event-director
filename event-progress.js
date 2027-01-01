@@ -22,18 +22,56 @@ function makeToken() {
     return '※CY' + number.toString(36).toUpperCase().padStart(7, '0').slice(-5) + '※';
 }
 
+const PRE_BLOCK_OR_TEXT_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>|[^<]+|</gi;
+const PRE_BLOCK_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>/gi;
+
+function hasTokenOutsidePre(text, token) {
+    if (typeof text !== 'string' || !token) return false;
+    return text.replace(PRE_BLOCK_RE, '').includes(token);
+}
+
+export function stripTokenOutsidePre(text, token) {
+    if (typeof text !== 'string' || !token) return text;
+    return text.replace(PRE_BLOCK_OR_TEXT_RE, part => /^<pre\b/i.test(part) ? part : part.replaceAll(token, ''));
+}
+
+export function peekAndStripDraftEndToken(message, track) {
+    const token = track?.endToken;
+    if (!message || !token || typeof message.mes !== 'string') return false;
+    const found = hasTokenOutsidePre(message.mes, token);
+    if (found) {
+        message.mes = stripTokenOutsidePre(message.mes, token);
+        if (typeof message.swipes?.[message.swipe_id] === 'string')
+            message.swipes[message.swipe_id] = stripTokenOutsidePre(message.swipes[message.swipe_id], token);
+    }
+    return found;
+}
+
+export function stampEnding(track, message) {
+    const token = track?.endToken;
+    if (!message || !token) return false;
+    const swipe = selectedSwipe(message);
+    const stamp = replyStamp(message);
+    for (const row of [message, swipe]) {
+        if (!row) continue;
+        (row.extra ??= {}).chuyueEnd = { token, stamp };
+    }
+    return true;
+}
+
 // Keep the result on the selected reply, never infer it from another swipe.
 export function readEnding(track, message) {
     const token = track?.endToken;
-    if (!token) return completedStory(message.mes);
+    const text = typeof message?.mes === 'string' ? message.mes : '';
+    if (!token) return completedStory(text);
     const swipe = selectedSwipe(message);
-    const found = message.mes.includes(token);
+    const found = hasTokenOutsidePre(text, token);
     const saved = swipe ? swipe.extra?.chuyueEnd : message.extra?.chuyueEnd;
     if (!found && saved?.token === token && saved.stamp === replyStamp(message)) return true;
     if (found) {
-        message.mes = message.mes.replaceAll(token, '');
+        message.mes = stripTokenOutsidePre(text, token);
         if (typeof message.swipes?.[message.swipe_id] === 'string')
-            message.swipes[message.swipe_id] = message.swipes[message.swipe_id].replaceAll(token, '');
+            message.swipes[message.swipe_id] = stripTokenOutsidePre(message.swipes[message.swipe_id], token);
     }
     for (const row of [message, swipe]) {
         if (!row) continue;
@@ -43,9 +81,11 @@ export function readEnding(track, message) {
     return found;
 }
 
-function replyStamp(message) {
+export function replyStamp(message) {
     // BBS may append ledger notes after the director has consumed the token.
-    const body = message.mes.replace(/\r?\n<(bbs_items|bbs_vars)>[\s\S]*?<\/\1>/gi, '');
+    const body = String(message?.mes || '')
+        .replace(/\r?\n<(bbs_items|bbs_vars)>[\s\S]*?<\/\1>/gi, '')
+        .replace(/\n*<!--so-theater:[\s\S]*?<!--\/so-theater-->/gi, '');
     return [message.swipe_id ?? 0, message.gen_started ?? '', body.length, body.slice(-32)].join('|');
 }
 
@@ -90,13 +130,14 @@ export function progressLength(message) {
     return Array.from(text.replace(/\s/gu, '')).length;
 }
 
-export function recordFloor(track, id, message, key, ended = false) {
+export function recordFloor(track, id, message, key, ended = false, options = null) {
     if (!Number.isInteger(id) || !validFloor(message, ended) || progressLength(message) < MIN_PROGRESS_LENGTH || id < track.nextFloor ||
         track.floors.some(row => row.id === id || row.key === key)) return null;
     track.floors.push({ id, key });
     track.nextFloor = id + 1;
     track.turns = track.baseTurns + track.floors.length;
-    const marker = readEnding(track, message);
+    let marker = readEnding(track, message);
+    if (!marker && options?.forceMarker && track.endToken) marker = stampEnding(track, message);
     const finished = (track.stageIndex === 0 && !track.event?.danger) || marker === true || (track.ending !== 'smart' && track.turns >= track.duration);
     return { marker, finished };
 }
