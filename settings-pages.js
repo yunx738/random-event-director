@@ -1,4 +1,5 @@
 import { CURRENT_VERSION } from './updates.js';
+import { missingConnectionField } from './connections.js';
 import { capacityChoice, saveCapacityChoice } from './pool-capacity.js';
 import { describeEvents } from './event-archive.js';
 const icons={
@@ -132,7 +133,7 @@ export function settingsPages(win, root, director) {
         back.hidden = !folder;
         for (const node of page.querySelectorAll('[data-section]')) node.classList.toggle('red-off-page', node.dataset.section !== id);
         if (id === 'api') {
-            connection.open = !director.connection?.read()?.model;
+            connection.open = !!missingConnectionField(director.connection?.read());
             find('.red-headers').open = true;
         }
 
@@ -153,7 +154,7 @@ export function settingsPages(win, root, director) {
         refreshArchives(s);
         choice.value = capacityChoice(director.context());
         const info = {
-            api: !director.connection?.read()?.model ? '待配置' : s.headerPreset?.nativePresetName ? '已配置' : '请选择预设',
+            api: missingConnectionField(director.connection?.read()) ? '待配置' : s.headerPreset?.nativePresetName ? '已配置' : '请选择预设',
             trigger: s.storyMode ? (s.storyManual ? '手动投掷' : '自动接续') : s.progressionMode ? '连续推进' :
                 s.fixedRoundEnabled ? '每 ' + s.fixedRoundInterval + ' 回合' : s.triggerProbability + '% 触发',
             director: s.directorPreset?.name?.split(' · ')[0] || '自定义',

@@ -28,19 +28,38 @@ export function durationGuide(state) {
         : state.progressionMode ? '命轨起始方向用一轮引入，后续每段 3～8，重大危机 8～15'
         : '瞬时 flash 固定 1、普通持续 2～5、重大事件 6～12、重大危机 8～15';
     return '每项填正整数 duration，按有效 AI 回复回合估计自然篇幅。参考：' + range +
-        '。只对本池允许的类型估计。考虑行动与场景跨度、人物参与、信息揭示、玩家决策和余波。篇幅与重大程度分别判断，范围仅供参考，允许短而重或长而轻，不为凑数拖延。';
+        '。只对本池允许的类型估计。按自然篇幅计入来回交谈、尝试、选择与余波，程序会另行应用篇幅倍率。一件小事也可以慢慢写，不用增加支线来填满回合。实际拒绝或解决就可以停。';
 }
 
 export function sceneDetail(e) {
     return e?.content || e?.summary || '';
 }
 
+// Repeating a possible turn of events on every request makes it look mandatory.
+// Give it one opportunity around the middle. A short arc may have no middle.
+export function stageDirection(track, continuation) {
+    const e = track.event;
+    const due = track.turns + 1 >= track.duration;
+    const lines = [];
+    if (continuation) {
+        lines.push('延续「' + e.title + '」，不重复开端。只承接正文已发生的部分。');
+        if (!e.core) lines.push('原定起因（仅供核对）：' + e.content);
+    }
+    if (e.core) lines.push('本段关注：' + e.core);
+    if (due && e.closing) lines.push('可停在这里，按实际选择调整：' + e.closing);
+    else if (continuation && !due && e.development && track.turns === Math.floor(track.duration / 2))
+        lines.push('仅在玩家的回应使它成立且尚未发生时取用：' + e.development);
+    lines.push(continuation
+        ? '先接住玩家这一步。谈话、尝试或余波可以占满本轮。玩家主动向前时给出实质反馈，遇到需要他决定的地方停下。'
+        : '先回应玩家眼前的事，只让一个相关细节进入现场。已有行动就顺势接入，不打断对话或跳到结果。');
+    lines.push('不另起事件，不替玩家选择。若已解决、被拒绝或前提失效，顺势放下。不要透露导演提示。');
+    return lines.join('\n');
+}
+
 export function majorInjection(track) {
     const e = track.event;
-    if (!track.started) return ['「' + e.title + '」' + e.content, e.core].filter(Boolean).join('\n');
-    const last = track.turns + 1 >= track.duration;
-    return ['延续「' + e.title + '」，不重复开端，略过已解决或失效的内容。',
-        e.core || (e.development ? '' : e.content), last ? e.closing : e.development].filter(Boolean).join('\n');
+    const opening = track.started ? '' : '「' + e.title + '」' + e.content + '\n';
+    return opening + stageDirection(track, track.started);
 }
 
 export function majorTurnEvent(major) {

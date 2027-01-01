@@ -97,7 +97,7 @@ export function mountUI(director, context, doc = document) {
         <div class="red-setting-row red-setting-wide"><label><input type="checkbox" data-setting="semanticRefinement"> 剧情精炼（实验性）</label>
         <p class="red-generation-note">NSFW 破不开时，可以试试这个选项。事件生成和小窗讨论都适用。</p></div>
         <div class="red-setting-row red-setting-wide"><label><input type="checkbox" data-setting="strictPool"> 严格事件池校验</label>
-        <small>默认自动修复格式，保留至少 60% 有效候选。勾选后要求完整 JSON 和全部有效候选。</small></div>
+        <small>默认自动修复格式，完整回复至少保留一项有效候选即可使用，截断时仍需达到目标的 60%。勾选后要求完整 JSON 和全部有效候选。</small></div>
         <div class="red-setting-field"><label><input type="checkbox" data-setting="unlimitedGenerationTime"> 副 AI 生成不限时</label>
         <label class="red-column" data-role="timeout-field" hidden>最多等待（秒）<input id="red-ai-timeout" class="text_pole" type="number" min="5" max="600" data-setting="timeoutSeconds"></label>
         ${settingHelp('副 AI 生成时间', '<p>默认勾选“不限时”，等待生成完成，可手动停止。取消勾选后按填写的秒数限制，范围为 5～600 秒。</p><p>适用于事件生成、小窗讨论和世界书首次读取；API 服务自身的超时限制仍有效。</p>')}</div>

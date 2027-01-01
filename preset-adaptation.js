@@ -118,7 +118,7 @@ export async function analyzePreset(director, ctx, state, entries, controller) {
     ];
     const result = await director.requestPoolAI(ctx, messages, state, controller, '预设分析超时', '预设分析已停止', 'adapt');
     return checked(director, controller, () => {
-        const raw = parseGenerationJSON(readGenerationText(result))?.exclude;
+        const raw = parseGenerationJSON(readGenerationText(result), '副 AI', { accept: v => Array.isArray(v?.exclude) })?.exclude;
         const exclude = Array.isArray(raw) && raw.map(n => typeof n === 'string' && /^\d+$/.test(n.trim()) ? Number(n) : n);
         const valid = Array.isArray(exclude) && exclude.filter(n => Number.isInteger(n) && n >= 1 && n <= entries.length);
         if (!valid || (exclude.length && !valid.length)) {

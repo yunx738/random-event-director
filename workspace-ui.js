@@ -946,9 +946,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         } catch (e) { notice = e.message; }
         refresh();
     }
-    const keydown = event => {
-        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send(); }
-    };
+    const keydown = event => discussionKey(event, send);
     const launch = event => { const target = event.target.closest('[data-launch]'); if (target) open(target.dataset.launch); };
     const throwDice = () => {
         if (director.chatLoading()) return;
@@ -1012,7 +1010,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     const miniChange = event => {
         if (event.target === mini('enabled')) setEvents(event.target.checked);
     };
-    window.addEventListener('click', click); window.addEventListener('change', change); input.addEventListener('keydown', keydown); entry.addEventListener('click', launch);
+    window.addEventListener('click', click); window.addEventListener('change', change); for (const type of ['keydown','keypress','keyup']) input.addEventListener(type, keydown); entry.addEventListener('click', launch);
     floatingDie.addEventListener('click', throwDice);
     storyProgressButton.addEventListener('click', toggleStoryProgress);
     const majorEnd = () => { void eventAction('end-major'); };
@@ -1057,7 +1055,7 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
         floatingDie.removeEventListener('click', throwDice);
         storyProgressButton.removeEventListener('click', toggleStoryProgress);
         menuButton.removeEventListener('click', fromMenu); entry.removeEventListener('click', launch);
-        window.removeEventListener('click', click); window.removeEventListener('change', change); input.removeEventListener('keydown', keydown);
+        window.removeEventListener('click', click); window.removeEventListener('change', change); for (const type of ['keydown','keypress','keyup']) input.removeEventListener(type, keydown);
     });
     director.requestStoryReading = showStoryIntro;
     director.confirmReplacement = confirmReplacement;
@@ -1072,4 +1070,13 @@ function buildWorkspace(director, context, settings, doc, refreshPanel, onDispos
     // Assigning canvas width or height clears the bitmap, even for the same value.
     observer?.observe(miniCanvas, { attributes: true, attributeFilter: ['width', 'height'] });
     return { refresh, open, get hidden() { return window.hidden; } };
+}
+
+export function discussionKey(event, send) {
+    if (event.key === 'Escape') return;
+    event.stopPropagation();
+    if (event.type !== 'keydown' || event.key !== 'Enter' ||
+        event.isComposing || event.keyCode === 229 || event.shiftKey) return;
+    event.preventDefault();
+    if (!event.repeat) void send();
 }

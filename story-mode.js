@@ -8,7 +8,7 @@ import { crisisRule, addPlotBrief } from './crises.js';
 import { headerMessages, pendingHeader } from './headers.js';
 import { reading, requestReading } from './story-text.js';
 import { indexed, startIndex, splitBatches, nextBatch, acceptBatch, missingIds, finishIndex, requireIndexTypes, indexMessages, plotNames, castNames } from './story-index.js';
-import { parseStoryJSON, storyMaterials, storyMessage, storyPromptKey, sameStoryWindow } from './story-worldbook.js';
+import { parseStoryJSON, storyMaterials, storyMessage, storyPromptKey, sameStoryWindow, hasChapter } from './story-worldbook.js';
 import { currentStoryTime, storyTime } from './story-time.js';
 import { linked, doupoMaterials, unlocked, progressKey } from './doupo.js';
 import { activeBranches, sectionsOf, semanticHits, storyPassages, visibleStoryText } from './story-sections.js';
@@ -18,7 +18,8 @@ const vectorKey = 'random_event_director_vectors_v1';
 const vectorConfig = raw => ({ endpoint:String(raw?.endpoint || '').trim(), apiKey:String(raw?.apiKey || '').trim(),
     model:String(raw?.model || '').trim() });
 export const readVectorConfig = ctx => vectorConfig(ctx.extensionSettings?.[vectorKey]);
-const usesPassages = s => s.storyVectorEnabled || s.storyIndex.materials.some(e => sectionsOf(e).segmented);
+// A chapter can change without crossing a date boundary, even in a short book.
+const usesSceneKey = s => s.storyVectorEnabled || s.storyIndex.materials.some(e => hasChapter(e) || sectionsOf(e).segmented);
 
 export class StoryMode {
     constructor(director) { this.d = director; }
@@ -177,7 +178,7 @@ export class StoryMode {
         const message = storyMessage(entries, index, time, dated, prompt, recent, [], semantic, this.branches(ctx,index));
         const data = JSON.parse(message.content);
         s.storyDate = time?.text || '';
-        const passages = usesPassages(s);
+        const passages = usesSceneKey(s);
         s.storyReferenceKey = passages ? 'passages:' + storyPromptKey(JSON.stringify([s.storyDate.slice(0,10),data.current_chapter,data.worldbook])) : dated.length ? 'date:' + time.text
             : data.positioning_source + ':' + s.storyDate + ':' + storyPromptKey(prompt || recent);
         s.storyReferenceLabel = dated.length ? time.text : prompt ? '当前提示词剧情' : '近期正文与通用设定';
@@ -255,8 +256,15 @@ export class StoryMode {
         const count = s.discussion.guide ? 3 : s.targetCount;
         const time = currentStoryTime(ctx);
         const poolTime = storyTime(s.storyPoolDate || s.storyPoolReferenceKey?.slice(5));
+        // A regenerated reply changes the prose fingerprint even if the source
+        // window is unchanged. A normal draw must still use the visible pool.
+        if (!collab && !replace && !rebuild && !indexOnly && !reroll && s.storyReplayTurn === ctx.chat.length &&
+            s.poolGenerated && s.eventPool.length && !usesSceneKey(s) &&
+            (s.storyPoolDate || '') === (time?.text || '')) {
+            return !shouldSelect || this.select(ctx, s, false);
+        }
         if (!collab && !replace && !rebuild && time && poolTime && s.storyPoolReferenceKey?.startsWith('date:') &&
-            s.poolGenerated && s.eventPool.length && indexed(s.storyIndex) && !usesPassages(s) && sameStoryWindow(s.storyIndex.materials, poolTime, time)) {
+            s.poolGenerated && s.eventPool.length && indexed(s.storyIndex) && !usesSceneKey(s) && sameStoryWindow(s.storyIndex.materials, poolTime, time)) {
             d.trace('剧情事件池复用', 'info', '适用剧情资料未变化，继续使用已有候选。', { count: s.eventPool.length }, s.owner, '');
             return !shouldSelect || this.select(ctx, s, reroll);
         }
@@ -293,7 +301,7 @@ export class StoryMode {
                 const sources = allowed.map(x => ({ ...x, 原著参考: m.plots.get(x.id)?.slice(0,2400) }));
                 addPlotBrief(messages, s.discussion.guide);
                 messages.push({role:'user',content:JSON.stringify({已解锁节点:sources,设定:m.setting})},
-                    {role:'system',content:'斗破联动：只从上述已解锁节点引出可持续展开的剧情。每项增加整数 nodeId。原著结局不可直接写成已发生。若无合适节点，以 nodeId 0 写本局眼前原创的小目标、打听消息或准备资源，不引入任何原著节点或跳过前置。不得把准备写成已经取得物品或完成门槛。沿用所选导演预设的风格，输出 events 数组。'});
+                    {role:'system',content:'斗破联动：已解锁仅表示可选。每项最多取一个已解锁节点的当前一步，允许整池留在眼前的交谈、准备或余波中。每项增加整数 nodeId。原著结局不可直接写成已发生。若无合适节点，以 nodeId 0 写本局眼前原创的小目标、打听消息或准备资源，不引入任何原著节点或跳过前置。不得把准备写成已经取得物品或完成门槛。沿用所选导演预设的风格，输出 events 数组。'});
                 const rule = crisisRule(messages, s, d.rng, [], avoid, count);
                 const raw = await send(messages, 'doupo');
                 const events = d.readEvents(controller,raw,count,messages,s,{...rule, allowedNodes:allowedIds, excluded: new Set(avoid ? [avoid.content] : [])});
@@ -355,6 +363,7 @@ export class StoryMode {
         } finally { if (d.fill === task) d.fill = null; d.changed(); }
     }
     commitPool(ctx, s, draw, reroll) {
+        delete s.storyReplayTurn;
         s.storyPoolGuideId = s.discussion.guide?.id || null;
         s.nextStoryPool = !!s.storyEpisode && !draw;
         s.refillAttempt = null;
@@ -487,7 +496,7 @@ export class StoryMode {
         const oneLine = value => String(value || '').replace(/\s+/g, ' ').replace(/｜/g, '∣').trim();
         const rows = [...history.values()].map(({ floor, title, core, status }) =>
             [floor + '楼', title, core, status].map(oneLine).join('｜'));
-        return { role:'user', content:'【历史事件履历】\n以下为实际生效过的事件和当时的方向，结局以正文为准。\n' + rows.join('\n') };
+        return { role:'user', content:'【历史事件履历】\n以下只记录曾经注入的方向。已结束、手动结束或重投仅说明引导状态，不保证人物接受或事情完成。以近期正文核实后果，避免重演。\n' + rows.join('\n') };
     }
     async roll(reroll = false) {
         const d = this.d, ctx = d.context(), s = d.state(ctx);

@@ -1,3 +1,4 @@
+import { hasEventContent, readObject } from './json-reader.js';
 import { hasToolCall } from './request-isolation.js';
 import { GenerationError } from './generation-errors.js';
 import { stripReasoning } from './story-text.js';
@@ -23,11 +24,63 @@ function hasReasoning(value) {
     return Boolean(message?.reasoning_content || message?.reasoning || value?.state?.reasoning);
 }
 
+// Collect arguments as data only. Never execute a tool or treat a diagnostic as prose.
+function outputCollector(kind) {
+    const calls = new Map();
+    let blocked = false;
+    function add(frame) {
+        const choice = frame?.choices?.[0], candidate = frame?.candidates?.[0] ?? frame;
+        const message = choice?.delta ?? choice?.message ?? frame;
+        const reason = choice?.finish_reason ?? candidate?.finishReason ?? frame?.finish_reason;
+        if (message?.refusal || frame?.refusal || frame?.promptFeedback?.blockReason ||
+            /filter|safety|blocklist|prohibited|recitation/i.test(reason)) blocked = true;
+        function save(id, args) {
+            if (args == null) return;
+            const text = typeof args === 'string' ? args : JSON.stringify(args);
+            calls.set(id, (choice?.delta ? calls.get(id) ?? '' : '') + text);
+        }
+        if (Array.isArray(message?.tool_calls)) message.tool_calls.forEach((t,i) => save(t?.index ?? i, t?.function?.arguments));
+        save('legacy', message?.function_call?.arguments);
+        if (Array.isArray(candidate?.content?.parts)) candidate.content.parts.forEach((p,i) => save('part'+i, p?.functionCall?.args));
+        if (/^MALFORMED_FUNCTION_CALL$/i.test(reason)) save('finish', candidate?.finishMessage ?? choice?.finish_message ?? frame?.finish_message);
+    }
+    function recover(content) {
+        if (blocked || !calls.size) return;
+        const keys = {
+            chat:['reply'],
+            index:['entries'], finalIndex:['entries','storyMode'], indexTypes:['storyMode'], adapt:['exclude'], unlock:['allowed'],
+        }[kind] ?? (['pool','story','guide','instant','doupo'].includes(kind) ? ['events'] : []);
+        if (!keys.length) return;
+        const events = keys.includes('events');
+        const accept = events ? hasEventContent : v => keys.some(k => {
+            if (k === 'reply') return typeof v?.reply === 'string' && v.reply.trim();
+            if (k === 'storyMode' || k === 'kind') return typeof v?.[k] === 'string' && v[k].trim();
+            return k === 'memory' ? v?.memory != null : Array.isArray(v?.[k]);
+        });
+        if (typeof content === 'string' && content.trim()) {
+            try {
+                const info = {};
+                const answer = readObject(content, { events, accept, info });
+                if (!info.truncated && accept(answer)) return content;
+            } catch { /* prose accompanying a structured tool response */ }
+        }
+        for (const text of calls.values()) {
+            try {
+                const value = readObject(text, { accept });
+                if (accept(value)) return JSON.stringify(value);
+            } catch { /* incomplete or unrelated tool */ }
+        }
+    }
+    return { add, recover };
+}
+
 // A stream can yield its first frame well after sendRequest resolves. Read
 // the matching complete document only after the native iterator is exhausted.
 export async function readSecondaryResponse(result, response, signal, onProgress, kind) {
     let reasoning = false;
+    const outputs = outputCollector(kind);
     const resultText = (text, truncated) => {
+        text = outputs.recover(text) ?? text;
         if ((response.toolCall || reasoning) && !stripReasoning(text)) {
             if (response.toolCall) throw new GenerationError('tool-calls', '副 AI 返回了工具调用（tool_calls），未提供可用正文');
             throw new GenerationError('reasoning-only', '副 AI 只返回了推理内容，未提供可用正文');
@@ -43,6 +96,7 @@ export async function readSecondaryResponse(result, response, signal, onProgress
             for await (const frame of result) {
                 signal.throwIfAborted();
                 if (frame?.error) throw Object.assign(new Error(frame.error.message || '流式接口返回错误'), { status: frame.status ?? frame.error.code });
+                outputs.add(frame);
                 response.toolCall ||= hasToolCall(frame);
                 reasoning ||= hasReasoning(frame);
                 if (kind === 'refinement') truncated = checkRefinementResult(frame) || truncated;
@@ -66,6 +120,8 @@ export async function readSecondaryResponse(result, response, signal, onProgress
         error.status = result.status ?? result.error.status ?? result.error.code;
         throw error;
     }
+    outputs.add(result);
+    if (Array.isArray(result?.outputFrames)) result.outputFrames.forEach(outputs.add);
     response.toolCall ||= hasToolCall(result);
     reasoning ||= hasReasoning(result);
     const truncated = kind === 'refinement' && checkRefinementResult(result);

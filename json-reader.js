@@ -64,6 +64,13 @@ function salvage(s) {
     return rows;
 }
 
+export function hasEventContent(value) {
+    return Array.isArray(value?.events) && value.events.some(row => {
+        const body = row?.content ?? row?.description ?? row?.eventContent;
+        return typeof body === 'string' && body.trim();
+    });
+}
+
 function unwrap(value) {
     if (Array.isArray(value)) return { events: value };
     if (value && typeof value === 'object') {
@@ -73,44 +80,83 @@ function unwrap(value) {
     return value;
 }
 
-export function readObject(input, { events = false, strict = false, info = {} } = {}) {
+// Only descend through response envelopes, never through arbitrary story fields.
+export function readObject(input, { events = false, strict = false, info = {}, accept, prefer } = {}) {
     if (strict) return JSON.parse(input);
-    const normalize = value => {
-        const nested = value?.data ?? value?.result;
-        if (nested && typeof nested === 'object' && !['events','exclude','entries','reply','allowed','content'].some(k => k in value)) {
-            value = nested; info.repaired = true;
+    const matches = events ? v => Array.isArray(v?.events) : accept;
+    function decode(value, depth = 0) {
+        if (depth > 8) throw new SyntaxError();
+        if (typeof value === 'string') {
+            info.repaired = true;
+            return decode(JSON.parse(value), depth + 1);
         }
-        if (!events) return value;
-        const output = unwrap(value);
+        if (matches?.(value)) return value;
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const nested = value.response ?? value.result ?? value.data ?? value.arguments ??
+                value.function_call?.arguments ?? value.tool_calls?.[0]?.function?.arguments ?? value.functionCall?.args;
+            if (nested != null && !value.error && !('events' in value)) {
+                try {
+                    const answer = decode(nested, depth + 1);
+                    if (!matches || matches(answer)) { info.repaired = true; return answer; }
+                } catch { /* not an envelope */ }
+            }
+        }
+        const output = events ? unwrap(value) : value;
         if (output !== value) info.repaired = true;
         return output;
-    };
-    try { return normalize(JSON.parse(input)); } catch { /* try the final answer */ }
+    }
+    try { return decode(JSON.parse(input)); } catch { /* look for a complete answer */ }
     info.repaired = true;
-    const body = input.slice(input.lastIndexOf('</think>') < 0 ? 0 : input.lastIndexOf('</think>') + 8);
-    const blocks = [...body.matchAll(/\x60{3}(?:json)?\s*([\s\S]*?)\x60{3}/gi)];
-    const text = clean(blocks.at(-1)?.[1] ?? body);
-    const found = [];
-    for (let i = 0; i < text.length; i++) {
-        if (!['{','['].includes(text[i])) continue;
-        const end = balancedEnd(text, i);
-        if (end < 0) {
-            if (!events) throw new SyntaxError();
-            const rows = salvage(text.slice(i));
-            if (rows.length) found.push({ events: rows });
-            info.truncated = true;
-            break;
+    const found = [], arrays = [], singles = [];
+    let partial;
+    const thought = /<(think|thinking|reasoning|analysis|思考)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/iy;
+    for (let i = 0; i < input.length; i++) {
+        if (input[i] === '<') {
+            thought.lastIndex = i;
+            if (thought.test(input)) { i = thought.lastIndex - 1; continue; }
         }
-        try { found.push(normalize(JSON.parse(text.slice(i, end)))); } catch { /* malformed segment */ }
+        if (input[i] !== '{' && input[i] !== '[') continue;
+        if (!/^[{[]\s*(?:["{[}\]]|$)/.test(input.slice(i))) continue;
+        const end = balancedEnd(input, i);
+        let raw;
+        if (end > 0) {
+            try { raw = JSON.parse(clean(input.slice(i, end))); } catch { /* check malformed wrapper */ }
+        }
+        if (raw === undefined) {
+            // Some providers put an unescaped JSON document inside "response":"...".
+            const prefix = input.slice(i).match(/^\{\s*"(?:response|arguments)"\s*:\s*"\s*(?=[{[])/);
+            if (prefix) {
+                const start = i + prefix[0].length;
+                if (balancedEnd(input, start) < 0) break;
+                i = start - 1;
+                continue;
+            }
+            if (end < 0) {
+                if (events) partial = salvage(clean(input.slice(i)));
+                break;
+            }
+        } else {
+            const answer = decode(raw);
+            if (!matches || matches(answer)) {
+                if (events && Array.isArray(raw)) arrays.push(answer);
+                else if (events && answer.events[0] === raw) singles.push(raw);
+                else found.push(answer);
+            }
+        }
         i = end - 1;
     }
+    // Ignore trailing metadata when a usable answer was already supplied.
+    // Preserve empty results for task-specific error messages if nothing better exists.
     if (events) {
-        const batches = found.filter(row => Array.isArray(row?.events));
-        // Several standalone events form one batch. For multiple complete
-        // answers keep the last, so an earlier example can't pad the count.
-        if (batches.length && batches.every(row => row.events.length === 1))
-            return { ...batches.at(-1), events: batches.flatMap(row => row.events) };
-        if (batches.length) return batches.at(-1);
-    } else if (found.length === 1) return found[0];
+        const batch = found.findLast(hasEventContent) ?? arrays.findLast(hasEventContent);
+        if (batch) return batch;
+        if (singles.length) return { events: singles };
+    } else if (prefer) {
+        const preferred = found.findLast(prefer);
+        if (preferred) return preferred;
+    }
+    if (found.length) return found.at(-1);
+    if (arrays.length) return arrays.at(-1);
+    if (partial?.length) { info.truncated = true; return { events: partial }; }
     throw new SyntaxError();
 }

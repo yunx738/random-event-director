@@ -19,6 +19,13 @@ const previousBuiltin = {
     'builtin-default': 1836280686, 'builtin-medium': 3991957964,
     'builtin-plot': 639266146, 'builtin-story': 3215885883,
 };
+// 3.6.5 short and previous long names, including the alternate canon text.
+const snapshots365 = {
+    'builtin-default': [584488976, 1598317473, 2978356182],
+    'builtin-medium': [2506656891, 3842738008],
+    'builtin-plot': [614409835, 3499129272],
+    'builtin-story': [3957817524, 44651297, 1570353058, 2803761251],
+};
 // Migrate only exact built-in snapshots, including their original template and name.
 const legacy = {"builtin-default":4121908571,"builtin-medium":270365455,"builtin-plot":1791128880,"builtin-story":3565066169};
 function fingerprint(value) {
@@ -56,6 +63,8 @@ export function activePreset(raw) {
         const preset = normalizePreset(raw);
         const original = BUILTIN_PRESETS.find(p => p.id === preset.id);
         const checksum = fingerprint(preset.name + preset.generatorPrompt + preset.injectionTemplate);
+        if (original && snapshots365[preset.id]?.includes(checksum))
+            return { ...original, completionPresetName: preset.completionPresetName };
         if (original && preset.name === previousNames[preset.id] &&
             preset.generatorPrompt === original.generatorPrompt && preset.injectionTemplate === original.injectionTemplate) {
             return { ...preset, name: original.name };
@@ -85,12 +94,12 @@ export function directorReminder(raw) {
     const preset = activePreset(raw);
     if (!BUILTIN_PRESETS.some(p => p.id === preset.id && p.generatorPrompt === preset.generatorPrompt)) return '';
     const focus = {
-        'builtin-default': '用人物反差、巧合或玩笑成真留下可接的场面。',
-        'builtin-medium': '用人物主动出招、机会或立场变化提供真实的选择。',
-        'builtin-plot': '让已有伏笔、愿望或行动后果产生具体的新进展。',
-        'builtin-story': '用当下真实可达的世界变化引出玩家能介入的故事。',
+        'builtin-default': '用一个只有这个人才会做的小动作，留下可接的场面。',
+        'builtin-medium': '只动一个条件，让玩家多一种做法或看法。',
+        'builtin-plot': '回应已有选择，给出眼下够用的反馈。',
+        'builtin-story': '从本局此时可见的人与事中选一个落脚点。',
     }[preset.id];
-    return focus + '内部多构思几个方向，筛掉无新变化、换人换世界仍成立、重复近期正文或彼此雷同的候选。逐项检查为什么现在发生、对谁有影响、玩家能怎样回应。保留有趣或能引发情绪变化的起因。仅输出最终候选。';
+    return focus + '逐项检查开场能否接住玩家刚才的行动。已有牵挂就让它得到回应，不用新的急事抢走注意。删除重复和与现场无关的构想，保留风格各异的入口。仅输出最终候选。';
 }
 
 export function injectionText(event, raw, ctx = {}) {
