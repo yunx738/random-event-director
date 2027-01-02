@@ -1107,7 +1107,8 @@ export function buildLibrarianQueries({
             `围绕${charNames.length ? charNames.join('、') : '当前在场人物'}`,
             location ? `在「${location}」` : '',
             topicSnippet ? `（近期语境：${topicSnippet}）` : '',
-            '，查找原著中的相处细节、性格习惯、说话口吻与历史渊源。',
+            b.pastBucket?.lastCompletedArc?.title ? `，结合「${b.pastBucket.lastCompletedArc.title}」的余波` : '',
+            '，查找原著中与眼前行动最相关的前因、人物动机、相处细节与说话口吻。',
         ];
         queries.push(q1Parts.filter(Boolean).join(''));
 
@@ -1121,7 +1122,7 @@ export function buildLibrarianQueries({
             }
         }
         if (anchorTitles.length) {
-            queries.push(`查找与后续篇章「${anchorTitles.join('」「')}」${keyItems.length ? `及关键物件「${keyItems.join('、')}」` : ''}相关的前因筹备、伏笔线索与人物动向。`);
+            queries.push(`查找与后续篇章「${anchorTitles.join('」「')}」${keyItems.length ? `及关键物件「${keyItems.join('、')}」` : ''}相关的前因筹备、伏笔线索与人物动向，优先给出最近一章的触发条件、人物为何介入及原文依据。`);
         }
     }
 

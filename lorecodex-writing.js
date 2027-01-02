@@ -190,7 +190,9 @@ export function detectNarrativePhase(input = {}) {
     // 原典窗口：已通过逐字证据校验或命中原典紧急事件
     const allowedIds = Array.isArray(unlockCache?.allowedIds) ? unlockCache.allowedIds : [];
     const anchorBId = anchorB?.id ?? anchorB?.nodeId ?? anchorB?.numericId;
-    const verifiedReady = Boolean(anchorB && allowedIds.some(id => String(id) === String(anchorBId)));
+    const verifiedReady = Array.isArray(unlockCache?.allowedArcIds)
+        ? Boolean(anchorB?.arcId && unlockCache.allowedArcIds.includes(anchorB.arcId))
+        : Boolean(anchorB && allowedIds.some(id => String(id) === String(anchorBId)));
     if (anchorB && (verifiedReady || hasCanonUrgency)) {
         return {
             phase: 'canon_window',
@@ -526,15 +528,20 @@ export function lorecodexDirectorReminder() {
  * [7] writingInstruction
  * [8] lorecodexDirectorReminder + final JSON instruction
  */
-export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, briefMsg, rulesMsg) {
+export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, briefMsg, rulesMsg, { motifs, instant = false } = {}) {
     const b = bundle && typeof bundle === 'object' ? bundle : {};
     const corpus = b.corpus || {};
     const st = state?.lorecodexState || {};
     const subMode = normalizeSubMode(state?.lorecodexSubMode || b.subMode);
-    const phase = normalizePhase(st.phase);
+    const phase = instant ? 'interlude' : normalizePhase(st.phase);
     const subTag = st.subTag || (st.interludeTurns <= 2 ? 'aftermath' : 'free_gap');
     const count = Math.max(1, Number(state?.targetCount) || 6);
-    const slots = assignSlotMotifs(count, subMode, phase, subTag);
+    const slots = motifs || assignSlotMotifs(count, subMode, phase, subTag);
+    const allowed = !instant && subMode !== 'sandbox' && Array.isArray(st.canonEventsAllowed) ? st.canonEventsAllowed : [];
+    const next = b.futureBucket?.lookaheadAnchors?.[0];
+    const verified = next?.arcId && allowed.find(a => a.arcId === next.arcId);
+    const canonCount = phase === 'canon_window' && verified
+        ? Math.max(1, Math.round(count * (subMode === 'canon' ? 0.6 : 0.4))) : 0;
     const authorStyle = b.authorStyle || null;
     const scale = calibrateScale(authorStyle, subMode, phase, state?.lorecodexInterludePace || 'balanced');
 
@@ -545,10 +552,12 @@ export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, brief
     const digestParts = [];
     if (authorStyle?.proseDigestText) digestParts.push(authorStyle.proseDigestText);
     if (authorStyle?.antiOocTaboos?.length) digestParts.push(`防OOC禁忌：${authorStyle.antiOocTaboos.slice(0, 6).join('；')}`);
-    const directorText = lorecodexPrompt(state, count, { authorStyleDigest: digestParts.join('\n') });
+    const directorText = instant
+        ? '你是典籍导演。只写眼前人物对玩家最新举动的即时反应，依原作口吻和此刻关系落笔，不引出下一章。'
+        : lorecodexPrompt(state, count, { authorStyleDigest: digestParts.join('\n') });
 
     const cast = b.castAndWorldBucket || b.castBucket || {};
-    const future = b.futureBucket || {};
+    const future = instant ? {} : b.futureBucket || {};
     const past = b.pastBucket || {};
     const materialPayload = {
         source_rule: LORECODEX_SOURCE_RULE,
@@ -598,7 +607,7 @@ export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, brief
             futureAppearances: (future.futureAppearances || []).slice(0, 12),
             upcomingArcGapHint: future.upcomingArcGapHint || null,
         },
-        canonEventsAllowed: Array.isArray(st.canonEventsAllowed) ? st.canonEventsAllowed : [],
+        canonEventsAllowed: allowed,
         divergedNodes: Object.entries(st.nodeStates || {})
             .filter(([, v]) => v?.status === 'diverged' || v?.status === 'blocked_broken')
             .slice(-8)
@@ -664,7 +673,11 @@ export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, brief
                 } : {}),
             },
         } : {}),
-        slotPlan: slots.map((m, idx) => ({ slot: idx + 1, source: 'interlude', motif: m.label })),
+        slotPlan: slots.map((m, idx) => ({
+            slot: idx + 1, motif: m.label,
+            ...(idx < canonCount ? { source: 'canon', nodeId: verified.nodeId, arcId: verified.arcId }
+                : { source: 'interlude', nodeId: 0 }),
+        })),
     };
 
     const normalizeMsgContent = (msg, fallback) => {
@@ -677,10 +690,16 @@ export function buildPoolMessages(bundle, state, sceneDataMsg, historyMsg, brief
     const sceneText = normalizeMsgContent(sceneDataMsg, '【当前场景】以最新聊天正文为准。');
     const briefText = normalizeMsgContent(briefMsg, '【玩家本次构想】无额外指定，自由贴合当下现场与典籍脉络发挥。');
     const rulesText = normalizeMsgContent(rulesMsg, `【生成与危机规则】${scale.crisisScaleNote}`);
-    const writingText = writingInstruction(state);
+    const writingText = writingInstruction(state, instant ? 'instant' : 'lorecodex');
     const finalText = [
         lorecodexDirectorReminder(),
-        `【最终输出要求】仅输出一个合法 JSON 对象，events 数组包含 ${count} 个候选，每项含 id, title, summary, content, core, development, closing, type, severity, weight, duration, danger, nodeId, arcId, motif，并列返回 "scene":{"time":"","location":"","characters":[],"stage":"","detectedOrder":null,"divergence":""}（detectedOrder 填根据近期正文判断当前已进入/跨过的原著章节整数序号，无把握或纯日常填 null；divergence 填近期正文中玩家已切实改变原著走向的一句话客观事实，无明显改变填空串 ""）。`,
+        '每项从最近正文最后一幕独立出发，先接玩家最新行动，再写一处可回应的变化。不能把候选、构想或书中后文算作已经发生。',
+        instant ? '仅返回 JSON 对象，events 数组含 ' + count + ' 项，每项含 title、content、motif、nodeId:0。' : [
+            'scene 只记录最近正文最后一幕。按 slotPlan 顺序写。优先对照司书原文、近期章节和人物关系，选一条有依据的动机、物件用途或世界规则，让它具体改变人物此刻的做法。资料不足时贴近现场，不杜撰原作事实。',
+            canonCount ? '原典槽按 arcId 对照对应章节和场景，保留原作起因、关键人物各自的目的和行动次序。从不同位置切入同一节点，不预演结局。若本局已改变前提，改写为 nodeId:0 的实际后果。' : '',
+            '卷间槽从已发生的后果或在场人物的需要切入。core 只写本幕矛盾，development 写有条件的可能，closing 写能自然停下的条件，不强加新转折。',
+            `【最终输出要求】仅输出一个合法 JSON 对象，events 数组包含 ${count} 个候选，每项含 id, title, summary, content, core, development, closing, type, severity, weight, duration, danger, nodeId, arcId, motif，并列返回 "scene":{"time":"","location":"","characters":[],"stage":"","detectedOrder":null,"divergence":""}（detectedOrder 填根据近期正文判断当前已进入/跨过的原著章节整数序号，无把握或纯日常填 null；divergence 填近期正文中玩家已切实改变原著走向的一句话客观事实，无明显改变填空串 ""）。`,
+        ].filter(Boolean).join('\n'),
     ].join('\n');
 
     return [
@@ -795,7 +814,8 @@ export function buildEpisodeInjection({
         if (nodeId === 0) {
             lines.push('本幕为事件间隙原创/过渡内容，着重写出原作笔触与人物相处细节。');
         }
-        lines.push('依正文调整，不替玩家行动或表态，不提后台指令与事件编号。');
+        lines.push('先回应玩家最新行动，用角色自己的口吻演出眼前一拍，不照搬提纲，不替玩家行动或表态，不提后台指令与事件编号。');
+        if (endingHint) lines.push(String(endingHint));
         return lines.join('\n');
     }
 
@@ -808,6 +828,6 @@ export function buildEpisodeInjection({
     if (!due && ev.development) lines.push(`可选发展：${ev.development}`);
     if (due && ev.closing) lines.push(`可选收束：${ev.closing}`);
     if (endingHint) lines.push(String(endingHint));
-    lines.push('上文为可选方向。按最新正文调整或略过失效环节，不替玩家选择；已经解决或被拒绝时及时自然结束。');
+    lines.push('先接玩家的回应，依人物原有动机和当前关系推进一处实际变化。略过已经写过或失效的环节，不替玩家选择；已解决或被拒绝时自然结束，不追加新冲突。');
     return lines.join('\n');
 }

@@ -1099,12 +1099,7 @@ export class LoreCodexMode {
                 }
             }
 
-            // 2. Calibrate scale & detect narrative phase.
-            const phaseInfo = this.updatePhase(ctx, s, bundle);
-            const cal = calibrateScale(bundle?.authorStyle || null, subMode, st.phase, s.lorecodexInterludePace || 'balanced');
-            if (cal?.suggestedWritingStyle) st.suggestedWritingStyle = cal.suggestedWritingStyle;
-
-            // 3. Two-phase precondition unlock verification for upcoming canon anchors (when applicable).
+            // Detect the phase, then refine it with evidence from this request.
             const upcomingAnchors = bundle?.futureBucket?.lookaheadAnchors || [];
             const allowedNodeIds = new Set([0]);
             const nodeMetaMap = new Map();
@@ -1115,8 +1110,12 @@ export class LoreCodexMode {
                 nodeMetaMap.set(numericId, a);
             });
 
+            // Unlock numbers are local to this window. Never reuse them for another chapter or swipe.
+            const progressKey = fnv1a32(JSON.stringify([st.corpusId, subMode, st.canonCursorOrder, ctx.chat.length,
+                recentText.slice(-3000), [...nodeMetaMap].map(([id, a]) => [id, a.arcId, a.order, a.preconditionHint])]));
+            if (st.unlockCache?.progressKey !== progressKey) st.unlockCache = null;
+            let phaseInfo = this.updatePhase(ctx, s, bundle);
             if (subMode !== 'sandbox' && upcomingAnchors.length && st.phase !== 'interlude') {
-                const progressKey = `${st.corpusId}|${st.canonCursorOrder}|${ctx.chat.length}`;
                 if (st.unlockCache?.progressKey === progressKey && Array.isArray(st.unlockCache.allowedIds)) {
                     for (const id of st.unlockCache.allowedIds) allowedNodeIds.add(id);
                 } else {
@@ -1143,6 +1142,7 @@ export class LoreCodexMode {
                         st.unlockCache = {
                             progressKey,
                             allowedIds: verifiedAllowed,
+                            allowedArcIds: verifiedAllowed.map(id => nodeMetaMap.get(id).arcId).filter(Boolean),
                             blockedIds: (verified?.blocked || []).map(x => ({ id: Number(x.id), reason: String(x.reason || '') })),
                         };
                     } catch {
@@ -1152,22 +1152,26 @@ export class LoreCodexMode {
                 }
             }
 
+            if (allowedNodeIds.size > 1) phaseInfo = this.updatePhase(ctx, s, bundle);
+            const cal = calibrateScale(bundle?.authorStyle || null, subMode, st.phase, s.lorecodexInterludePace || 'balanced');
+            if (cal?.suggestedWritingStyle) st.suggestedWritingStyle = cal.suggestedWritingStyle;
+
             // 4. Motif assignment + crisis calibration + 9-layer anti-recency-hijack message stack.
             const motifs = assignSlotMotifs(count, subMode, st.phase, phaseInfo?.subTag || null, () => d.rng(10000) / 10000);
             const sceneDataMsg = { role: 'user', content: sceneData(ctx, s, mainPromptText, plan) };
             const historyMsg = this.historyMessage(ctx, s);
-            const tempMessages = [...headerMessages(s.headerPreset, ctx)];
-            if (avoid) {
-                tempMessages.push({
-                    role: 'user',
-                    content: `【玩家本次剧情偏好】\n主动放弃：${avoid.title}｜${avoid.core || avoid.content}\n请探索其他方向。`,
-                });
-            }
+            const headerMsgs = headerMessages(s.headerPreset, ctx);
             const briefMsgs = [];
             addPlotBrief(briefMsgs, s.discussion.guide);
-            const briefMsg = briefMsgs[0] || null;
+            if (avoid) {
+                briefMsgs.push({
+                    role: 'user',
+                    content: `【玩家本次剧情偏好】\n主动放弃：${avoid.title}｜${avoid.core || avoid.content}\n请换一个核心矛盾或介入方式，别只换人物和措辞。`,
+                });
+            }
+            const briefMsg = briefMsgs.map(m => m.content).join('\n') || null;
 
-            const crisis = crisisRule(tempMessages, s, d.rng, [], avoid, count, {
+            const crisis = crisisRule([...headerMsgs], s, d.rng, [], avoid, count, {
                 crisisChanceOverride: cal?.crisisChance,
                 crisisScaleNote: cal?.crisisScaleNote,
                 isMicro: Boolean(cal?.isMicro),
@@ -1175,7 +1179,6 @@ export class LoreCodexMode {
             });
             const rulesLines = [
                 ...(crisis.ideas ? [crisis.ideas] : []),
-                `【典籍母题槽位】${JSON.stringify(motifs)}`,
                 `【允许的 nodeId 白名单】0（卷间原创）${allowedNodeIds.size > 1 ? '、' + [...allowedNodeIds].filter(id => id > 0).join('、') : ''}`,
                 crisis.eligible ? '本池允许但不要求生成一项重大危机（danger:true，severity:major，weight:20）。' : '本池不生成随机重大危机，danger 默认为 false。',
                 cal?.crisisScaleNote || '',
@@ -1184,7 +1187,6 @@ export class LoreCodexMode {
             ].filter(Boolean);
             const rulesMsg = { role: 'system', content: rulesLines.join('\n') };
 
-            const headerMsgs = headerMessages(s.headerPreset, ctx);
             const headerText = headerMsgs.map(m => m.content).filter(Boolean).join('\n\n');
             const canonEventsAllowed = [...allowedNodeIds].filter(id => id > 0).map(id => {
                 const a = nodeMetaMap.get(id);
@@ -1203,12 +1205,15 @@ export class LoreCodexMode {
                 historyMsg,
                 briefMsg,
                 rulesMsg,
+                { motifs },
             );
             requestReading(messages, plan);
 
             checkReroll();
             const raw = await send(messages, 'lorecodex');
-            const parsed = checked(d, controller, () => parseGenerationJSON(readGenerationText(raw), '典籍剧情'));
+            const info = {};
+            const parsed = checked(d, controller, () => parseGenerationJSON(readGenerationText(raw), '典籍剧情',
+                { events: true, strict: s.strictPool, info }));
             if (!Array.isArray(parsed?.events) || !parsed.events.length) {
                 throw new GenerationError('invalid-events', '典籍导演未返回有效事件数组');
             }
@@ -1229,7 +1234,8 @@ export class LoreCodexMode {
             };
             for (const row of parsed.events) {
                 if (!row || typeof row !== 'object') continue;
-                const body = typeof row.content === 'string' ? row.content.trim() : '';
+                const content = row.content ?? (!s.strictPool && (row.description ?? row.eventContent));
+                const body = typeof content === 'string' ? content.trim() : '';
                 const title = typeof row.title === 'string' ? row.title.trim() : '';
                 if (!body || !title || excluded.has(body)) continue;
                 const validated = validateLoreCodexEvent(row, { ...ctxPack, hasDanger });
@@ -1243,12 +1249,12 @@ export class LoreCodexMode {
                 accepted.push({
                     id: d.makeId(),
                     title: cleanRow.title || title,
-                    content: cleanRow.content || body,
+                    content: body,
                     type: typeof cleanRow.type === 'string' ? cleanRow.type.slice(0, 40) : 'situation',
                     weight: danger ? 20 : Math.min(100, Math.max(1, Math.round(Number(cleanRow.weight) || 10))),
                     ...sceneFields(danger ? { ...cleanRow, severity: 'major' } : cleanRow),
                     nodeId,
-                    arcId: String(cleanRow.arcId || refMeta?.arcId || ''),
+                    arcId: String(refMeta?.arcId || ''),
                     motif: String(cleanRow.motif || (nodeId > 0 ? 'canon' : 'slice')),
                     ...(refMeta ? { canonRef: { arcId: refMeta.arcId || '', nodeId: String(refMeta.nodeId || nodeId), order: refMeta.order ?? null } } : {}),
                     ...(danger ? { danger: true } : {}),
@@ -1256,6 +1262,10 @@ export class LoreCodexMode {
                     status: 'available',
                 });
                 if (accepted.length >= count) break;
+            }
+            if ((s.strictPool && (accepted.length !== count || parsed.events.length !== count))
+                || (info.truncated && accepted.length < Math.ceil(count * 0.6))) {
+                throw new GenerationError('filtered-events', `典籍目标 ${count} 个，有效 ${accepted.length} 个，未达到${s.strictPool ? '严格' : '截断恢复'}要求`);
             }
             if (!accepted.length) throw new GenerationError('filtered-events', '典籍候选均未通过前置或危机校验');
 
@@ -1434,12 +1444,13 @@ export class LoreCodexMode {
                 null,
                 null,
                 rulesMsg,
+                { instant: true },
             );
             requestReading(messages, plan);
 
             const raw = await d.requestPoolAI(ctx, messages, s, controller, '卷间即时生成超时', '卷间即时已取消', 'instant', count);
             if (!this.current(ctx, s, epoch, controller.signal)) return false;
-            const parsed = checked(d, controller, () => parseGenerationJSON(readGenerationText(raw), '卷间即时'));
+            const parsed = checked(d, controller, () => parseGenerationJSON(readGenerationText(raw), '卷间即时', { events: true }));
             const previous = refresh && draw ? s.pendingEvent?.event : null;
             const candidates = (parsed?.events || []).filter(r => r?.title && r?.content && r.content !== previous?.content)
                 .map(r => ({

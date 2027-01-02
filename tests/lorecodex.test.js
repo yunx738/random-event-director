@@ -860,6 +860,7 @@ test('Director 端到端: canon/semi/sandbox 生成、lorecodexUnlock 逐字拦�
             ],
         };
 
+        let poolMessages;
         let requestHandler = async (_ctx, _msgs, _state, _sig, _onProg, kind) => {
             if (kind === 'lorecodexUnlock') {
                 unlockCalls.push(kind);
@@ -872,6 +873,7 @@ test('Director 端到端: canon/semi/sandbox 生成、lorecodexUnlock 逐字拦�
                     blocked: [],
                 });
             }
+            poolMessages = _msgs;
             // Pool generation: 1 whitelisted canon node + 5 interlude events
             return JSON.stringify({
                 events: [
@@ -908,8 +910,17 @@ test('Director 端到端: canon/semi/sandbox 生成、lorecodexUnlock 逐字拦�
         s.lorecodexState.interludeTurns = 6;
 
         // 1. Canon prepare -> runs lorecodexUnlock, allows verbatim node 1, rejects hallucinated node 2
-        const okCanon = await d.lorecodex.prepare({ manual: true, draw: false });
+        const okCanon = await d.lorecodex.prepare({ manual: true, draw: false, avoid: { title: '旧方向', content: '值夜巡逻' } });
         assert.equal(okCanon, true);
+        const material = JSON.parse(poolMessages[2].content);
+        assert.equal(material.mode.phase, 'canon_window');
+        assert.match(poolMessages[5].content, /值夜巡逻/);
+        assert.equal(material.slotPlan.length, 6);
+        const canonSlots = material.slotPlan.filter(slot => slot.source === 'canon');
+        assert.equal(canonSlots.length, 4);
+        assert.ok(canonSlots.every(slot => slot.nodeId === 1 && slot.arcId === 'arc_12'));
+        assert.ok(material.slotPlan.some(slot => slot.nodeId === 0));
+        assert.doesNotMatch(poolMessages[6].content, /典籍母题槽位/);
         assert.equal(unlockCalls.length, 1);
         assert.deepEqual(s.lorecodexState.unlockCache.allowedIds, [1]);
         assert.ok(s.lorecodexState.unlockCache.blockedIds.some(b => b.id === 2 && b.reason === 'invalid_quote'));
@@ -987,6 +998,21 @@ test('Director 端到端: canon/semi/sandbox 生成、lorecodexUnlock 逐字拦�
         assert.equal(okSand, true);
         assert.equal(unlockCalls.length, 0);
         assert.ok(s.eventPool.every(e => e.nodeId === 0));
+
+        // A complete event in an array can be recovered without authorizing a canon node.
+        requestHandler = async () => JSON.stringify([{ title: '封蜡', description: '她把旧信递回。', nodeId: 0, arcId: 'wrong' }]);
+        const replacePool = () => d.lorecodex.prepare({ manual: true, replace: true, draw: false });
+        assert.equal(await replacePool(), true);
+        assert.equal(s.eventPool.length, 1);
+        assert.equal(s.eventPool[0].content, '她把旧信递回。');
+        assert.equal(s.eventPool[0].arcId, '');
+        const savedId = s.eventPool[0].id;
+        requestHandler = async () => '{"events":[{"title":"新信","content":"门口有信。"},{"title":"未完';
+        assert.equal(await replacePool(), false);
+        s.strictPool = true;
+        requestHandler = async () => JSON.stringify({ events: [{ title: '新信', content: '门口有信。' }] });
+        assert.equal(await replacePool(), false);
+        assert.equal(s.eventPool[0].id, savedId);
     } finally {
         if (prevLC === undefined) delete globalThis.LoreCodexAPI;
         else globalThis.LoreCodexAPI = prevLC;
@@ -1973,3 +1999,21 @@ test('双向协同: scene.detectedOrder 自动进度跟进、scene.divergence �
 
 
 
+
+test('典籍只为已核实的当前章节安排原典候选，即时与沙盒不推进章节', () => {
+    const anchor = { arcId: 'a12', nodeId: 'scene_12', title: '北城拍卖会' };
+    const bundle = { futureBucket: { lookaheadAnchors: [anchor] } };
+    const generate = (mode, arcId, instant = false) => buildPoolMessages(bundle, {
+        targetCount: 6, lorecodexSubMode: mode,
+        lorecodexState: { phase: 'canon_window', canonEventsAllowed: [{ nodeId: 1, arcId }] },
+    }, null, null, null, null, { instant });
+    const slots = messages => JSON.parse(messages[2].content).slotPlan;
+    assert.equal(slots(generate('semi', 'a12')).filter(s => s.nodeId === 1).length, 2);
+    assert.ok(slots(generate('canon', 'a13')).every(s => s.nodeId === 0));
+    assert.ok(slots(generate('sandbox', 'a12')).every(s => s.nodeId === 0));
+    const instant = generate('canon', 'a12', true);
+    assert.ok(slots(instant).every(s => s.nodeId === 0));
+    assert.match(instant[7].content, /一两句/);
+    assert.doesNotMatch(instant.map(m => m.content).join(''), /北城拍卖会|detectedOrder|100～200/);
+    assert.match(buildEpisodeInjection({ turns: 0, endingHint: '※CYABCDE※' }), /※CYABCDE※/);
+});
