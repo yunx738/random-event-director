@@ -4,9 +4,9 @@ import { floorMarker } from './floor-markers.js';
 const pending = new WeakMap();
 const name = /^[\p{L}_][\p{L}\p{N}_-]{0,47}$/u;
 const narrative = /^(content|story_scene|now_plot|story|maintext|正文|剧情|parallel_line|locator|scene_time)$/i;
-const reasoning = new Set('think thinking thought reasoning analysis acg_think chain_of_thought draft story_driver combat_driver combat_cot adversary_cot parallel_line_drive 思考 思维链 推理过程'.split(' '));
+const reasoning = new Set('think thinking thought reasoning analysis acg_think chain_of_thought draft ending_draft story_driver combat_driver combat_cot adversary_cot parallel_line_drive 思考 思维链 推理过程'.split(' '));
 const patches = new Set('update updatevariable jsonpatch json_patch variables stat_data delta_data ta_graph_delta mvu statusplaceholderimpl openingplaceholder selection secure_log lore_search bbs_items bbs_vars customfunction worldcustomfunction 变量更新'.split(' '));
-const auxiliary = new Set([...patches, ...'status statusbar option options choices advice tool_call tool_calls function_call summary memory_log affinity 状态栏'.split(' ')]);
+const auxiliary = new Set([...patches, ...'status statusbar special_status wlog npc_log option options choices advice tool_call tool_calls function_call summary memory_log affinity 状态栏'.split(' ')]);
 
 function dropBlocks(text, names, recoverReasoning = false) {
     const tags = /<!--[\s\S]*?(?:-->|$)|<(\/?)([\p{L}_][\p{L}\p{N}_-]*)(?:\s[^<>]*?)?\s*(\/?)>/gu;
