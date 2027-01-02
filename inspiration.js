@@ -66,7 +66,7 @@ export function poolInspiration(messages, state, presetId, count, eligible, rand
     if (eligible && count >= 5) suggest('仅在已有征兆、损失严重且仍可介入时考虑：' + draw('H', risks));
     pending.set(messages, { owner:state.owner, used });
     return [
-        voice + '以下灵感可改写或舍弃，未指定的候选自由发挥。让玩家在不同候选中能做的第一件事有所区别。',
+        voice + '以下是备选灵感，编号仅供参考。与当前节奏不合时可以全部舍弃。每项最多借一个细节融入正在做的事，不另起支线。不同候选可以有不同的回应方式。',
         '优先遵从玩家构想、当前目标、时间线与阵容限制。旧事必须有据，灵感并非已发生的事实。外出只给理由与去处，去留由玩家决定。不要输出灵感说明。',
         ...lines,
     ].join('\n');

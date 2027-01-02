@@ -8,7 +8,11 @@ function fixture(fetchFn, options = {}) {
     const updater = new ExtensionUpdater({
         context: () => ({ getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'test' }) }),
         installation: async () => ({ extensionName: 'random-event-director', global: true }),
-        fetchFn: async (...args) => { calls.push(args); return fetchFn(...args); }, ...options,
+        fetchFn: async (...args) => {
+            if (args[0] === '/api/extensions/version') return reply({ currentBranchName: 'main' });
+            calls.push(args);
+            return fetchFn(...args);
+        }, ...options,
     });
     return { updater, calls };
 }
@@ -74,4 +78,15 @@ test('更新期间关闭界面不会对已卸载界面执行回调', async () =>
     const task = f.updater.update(); await new Promise(resolve => setImmediate(resolve));
     f.updater.dispose(); release(reply({ isUpToDate: false })); await task;
     assert.equal(changes, 1); assert.equal(await f.updater.update(), false);
+});
+
+test('安装分支与当前页面不一致时只查询版本，不更新', async () => {
+    const calls = [];
+    const { updater } = fixture(null, { fetchFn: async url => {
+        calls.push(url);
+        return reply({ currentBranchName: 'beta' });
+    } });
+    assert.equal(await updater.update(), false);
+    assert.deepEqual(calls, ['/api/extensions/version']);
+    assert.match(updater.state.message, /分支与页面版本不一致/);
 });

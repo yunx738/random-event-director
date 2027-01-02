@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Diagnostics, inspectPrompt, errorCategory } from '../diagnostics.js';
 import { install } from '../index.js';
 import { parseEvents } from '../engine.js';
-import { CONNECTION_KEY } from '../connections.js';
+import { ConnectionSettings, CONNECTION_KEY } from '../connections.js';
 
 function fixture({ writeFails = false, hooks = true } = {}) {
     const handlers = new Map(), store = {};
@@ -28,7 +28,7 @@ function prepareRefill(f, apiKey = '') {
     f.ctx.chat.push({ is_user: false, mes: 'private reply', gen_finished: 'done' });
     f.ctx.getPresetManager = () => ({ getCompletionPresetByName: () => ({ prompts: [{ identifier: 'p', role: 'system', content: 'style' }] }) });
     f.s.headerPreset = { nativePresetName: 'test' };
-    f.ctx.extensionSettings[CONNECTION_KEY] = { endpoint: 'https://example.invalid/v1', model: 'mock-model', apiKey, nonStreaming: true };
+    new ConnectionSettings({ storage: () => f.ctx.extensionSettings }).save({ endpoint: 'https://example.invalid/v1', model: 'mock-model', apiKey, nonStreaming: true });
 }
 test('诊断：完整注入、组装、发送前检测、消费和清除；导出不包含私密文本', () => {
     const f = fixture();
@@ -145,7 +145,7 @@ async function streamFixture(run) {
     const f = fixture();
     try {
         prepareRefill(f);
-        f.ctx.extensionSettings[CONNECTION_KEY].nonStreaming = false;
+        f.ctx.extensionSettings[CONNECTION_KEY].slots[0].config.nonStreaming = false;
         f.ctx.ChatCompletionService = { async sendRequest(payload, extract, signal) {
             const response = await fetch('/api/backends/chat-completions/generate', {
                 method: 'POST', body: JSON.stringify(payload), signal });
@@ -322,7 +322,7 @@ test('插件重建 Request 后，仍能取回副 AI 正文并与主回合隔离'
     const f=fixture();
     try {
         prepareRefill(f);
-        f.ctx.extensionSettings[CONNECTION_KEY].nonStreaming=false;
+        f.ctx.extensionSettings[CONNECTION_KEY].slots[0].config.nonStreaming=false;
         f.s.injectionMode='force'; f.s.forceInjection=true;
         f.emit('GENERATION_STARTED','normal',{},false);
         f.s.pendingEvent={event:{id:'other',title:'主回合',content:'不能进入副请求'}};

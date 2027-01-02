@@ -23,7 +23,7 @@ test('独立 API 地址支持基础地址和完整聊天补全地址，拒绝凭
 test('连接配置全局保存，密钥不进入导演或头部预设导出', () => {
     const storage = {}; let writes = 0;
     const c = new ConnectionSettings({ storage: () => storage, persist: () => writes++ });
-    c.save(own); assert.equal(c.read().model, own.model); assert.equal(writes, 1); assert.equal(storage[CONNECTION_KEY].apiKey, own.apiKey);
+    c.save(own); assert.equal(c.read().model, own.model); assert.equal(writes, 1); assert.equal(storage[CONNECTION_KEY].slots[0].config.apiKey, own.apiKey);
     const library = new PresetLibrary({ storage: () => storage, makeId: () => 'director' });
     assert.ok(!library.exportJSON(DEFAULT_PRESET).includes(own.apiKey));
     const heads = new HeaderLibrary({ storage: () => storage, makeId: () => 'header' });
@@ -55,7 +55,7 @@ test('未配置或旧版共用连接不能借用主 API，确认保存后只使�
     const settings = { headerPreset: selected };
     assert.equal(connection.read().mode, 'independent');
     await assert.rejects(requestPool(ctx, [], settings, signal, connection.read()), /地址/);
-    storage[CONNECTION_KEY] = { ...own, mode: 'current' };
+    storage.random_event_director_connection_v1 = { ...own, mode: 'current' };
     assert.equal(connection.read().needsConfirmation, true);
     await assert.rejects(requestPool(ctx, [], settings, signal, connection.read()), /确认独立 API/);
     assert.throws(() => connection.save({ ...own, endpoint: '' }), /地址/);
@@ -142,4 +142,25 @@ test('更换独立连接取消旧请求，密钥不会被保存到聊天 metadat
     f.finish();
     assert.equal(await refill, false); assert.ok(!JSON.stringify(f.ctx.chatMetadata).includes(own.apiKey));
     f.d.start('normal'); assert.throws(() => f.d.applyConnection(own));
+});
+
+test('旧副 AI 作为导演档位读取，保存后保持跟随引用，删除后不复活', () => {
+    const legacy = { ...own, nonStreaming: true, excludeSampling: true, isolatedEnvironment: true };
+    const storage = { random_event_director_connection_v1: legacy };
+    const director = new ConnectionSettings({ storage: () => storage });
+    const other = new ConnectionSettings({ storage: () => storage, system: 'other' });
+    const id = director.selected();
+    assert.ok(id);
+    assert.deepEqual(director.read(), { ...legacy, needsConfirmation: false, slotId: id });
+    assert.equal(storage[CONNECTION_KEY], undefined);
+    other.save(null, { action: 'follow' });
+    director.save({ ...legacy, model: 'updated' });
+    assert.equal(other.read().model, 'updated');
+    assert.equal(other.read().slotId, id);
+    assert.equal(director.slots().length, 1);
+    assert.throws(() => director.save(null, { action: 'delete' }));
+    other.save({ ...own, model: 'separate' }, { id: '' });
+    director.save(null, { action: 'delete' });
+    assert.equal(director.read().model, '');
+    assert.equal(other.read().model, 'separate');
 });

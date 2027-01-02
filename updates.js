@@ -1,9 +1,10 @@
-export const CURRENT_VERSION = '3.6.5';
+import { CURRENT_VERSION, BUILD_CHANNEL, channelFor, labelFor, verifyInvite } from './release-channel.js';
+export { CURRENT_VERSION };
 export const UPDATE_SETTINGS_KEY = 'random_event_director_updates_v1';
-export const REPOSITORY_URL = 'https://github.com/lucigra-Red/random-event-director';
-const SOURCES = [
-    'https://raw.githubusercontent.com/lucigra-Red/random-event-director/main/manifest.json',
-    'https://cdn.jsdelivr.net/gh/lucigra-Red/random-event-director@main/manifest.json',
+export const REPOSITORY_URL = 'https://github.com/lucigra-Red/luna-director';
+const sources = channel => [
+    'https://raw.githubusercontent.com/lucigra-Red/luna-director/'+channel+'/manifest.json',
+    'https://cdn.jsdelivr.net/gh/lucigra-Red/luna-director@'+channel+'/manifest.json',
 ];
 
 async function installedExtension() {
@@ -15,24 +16,58 @@ async function installedExtension() {
 }
 
 export class ExtensionUpdater {
-    constructor({ context, changed = () => {}, fetchFn = (...args) => globalThis.fetch(...args), installation = installedExtension }) {
-        Object.assign(this, { context, changed, fetchFn, installation });
+    constructor({ context, changed = () => {}, fetchFn = (...args) => globalThis.fetch(...args), installation = installedExtension,
+        channel = BUILD_CHANNEL, verify = verifyInvite, remember = async () => {} }) {
+        Object.assign(this, { context, changed, fetchFn, installation, channel, verify, remember });
         this.state = { updating: false, done: false, message: '' };
         this.task = null; this.disposed = false;
     }
-    update() {
+    update() { return this.start(this.channel); }
+    switchChannel(channel, password) {
+        if (!['beta','main'].includes(channel) || channel === this.channel) return Promise.resolve(false);
+        return this.start(channel, password);
+    }
+    start(channel, password) {
         if (this.disposed || this.state.done) return Promise.resolve(false);
         if (this.task) return this.task;
         this.state.updating = true; this.state.message = '正在更新初月，请稍候…'; this.changed();
         // Defer execution so a synchronous setup failure also clears the shared task.
-        this.task = Promise.resolve().then(() => this.run());
+        this.task = Promise.resolve().then(() => this.run(channel, password));
         return this.task;
     }
-    async run() {
+    async run(channel, password) {
+        let switched = false;
         try {
+            const switching = this.channel !== channel;
+            if (switching && channel === 'beta' && !(await this.verify(password))) throw Error('测试密码不正确，未切换渠道。');
+            password = '';
             const ctx = this.context();
             if (!ctx.getRequestHeaders) throw new Error('此酒馆版本不支持直接更新，请在扩展管理中更新。');
             const target = await this.installation();
+            const post = async (path, extra = {}) => {
+                const r = await this.fetchFn('/api/extensions/'+path, {
+                    method:'POST', headers:ctx.getRequestHeaders(), body:JSON.stringify({...target,...extra}),
+                });
+                if (!r.ok) throw Error(r.status===403 ? '没有权限更改扩展，请联系酒馆管理员。' :
+                    r.status===409 ? '本地文件有修改，已停止切换。' : '无法确认或切换分支，请检查酒馆扩展管理和 Git 安装。');
+                return r;
+            };
+            const branch = async () => (await (await post('version')).json()).currentBranchName;
+            const current = await branch();
+            if (!current) throw Error('未检测到 Git 分支，请在酒馆扩展管理中确认安装方式。');
+            if (current !== this.channel) throw Error('安装分支与页面版本不一致，请刷新并在扩展管理中确认分支。');
+            if (switching) {
+                const branches = await (await post('branches')).json();
+                const remote = 'origin/'+channel;
+                if (!Array.isArray(branches) || !branches.some(b=>b.name===remote))
+                    throw Error(labelFor(channel)+' 分支尚不可用，已保留当前渠道。');
+                if (this.disposed) return false;
+                await post('switch',{branch:remote});
+                switched = true;
+                if (await branch() !== channel) throw Error('未能确认目标分支。');
+                if (channel === 'beta') await this.remember(ctx).catch(()=>{ /* Confirm again after reload. */ });
+            }
+            if (!switched && this.disposed) return false;
             const response = await this.fetchFn('/api/extensions/update', {
                 method: 'POST', headers: ctx.getRequestHeaders(),
                 body: JSON.stringify({ ...target, force: false }),
@@ -47,10 +82,13 @@ export class ExtensionUpdater {
             const result = await response.json();
             if (typeof result?.isUpToDate !== 'boolean') throw new Error('更新服务返回了无法识别的结果，请在扩展管理中确认更新状态。');
             this.state.done = true;
-            this.state.message = result.isUpToDate ? '本地扩展已是最新，请刷新页面载入。' : '初月已更新，刷新页面后生效。';
+            this.state.message = switched ? '已切换至'+labelFor(channel)+'，请刷新页面生效。' :
+                result.isUpToDate ? '本地扩展已是最新，请刷新页面载入。' : '初月已更新，刷新页面后生效。';
             return true;
         } catch (error) {
-            this.state.message = error?.message || '更新失败，请检查网络连接或酒馆服务端日志。';
+            this.state.done = switched;
+            this.state.message = (switched ? '已执行分支切换，更新未确认完成，请刷新并核对渠道。' : '') +
+                (error?.message || '更新失败，请检查网络连接或酒馆服务端日志。');
             return false;
         } finally {
             this.task = null; this.state.updating = false;
@@ -109,7 +147,8 @@ export class UpdateChecker {
                 if (!response.ok) return '';
                 const text = await response.text(); if (text.length > 10000) return '';
                 const value = JSON.parse(text)?.version;
-                return versionParts(value) ? value.trim() : '';
+                const parts = versionParts(value);
+                return parts && (channelFor(this.version)==='beta' ? parts.pre[0]==='beta' : !parts.pre.length) ? value.trim() : '';
             })()]);
             return result;
         } catch { return ''; }
@@ -131,7 +170,7 @@ export class UpdateChecker {
     async run(manual) {
         try {
             let latest = '';
-            for (const source of SOURCES) {
+            for (const source of sources(channelFor(this.version))) {
                 if (this.disposed || (!manual && !this.autoEnabled())) return false;
                 latest = await this.read(source); if (latest) break;
             }

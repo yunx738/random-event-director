@@ -106,12 +106,12 @@ export function endingPrompt(track, remind = false) {
     if (!track || (track.stageIndex === 0 && !track.event?.danger)) return '';
     const due = track.turns + 1 >= track.duration;
     const token = track.endToken ??= makeToken();
-    const end = `若事件将在本轮自然完成、被明确拒绝或失效，保持回复格式和开头结构，在正文开头或第一句话中尽早插入一次 ${token}，无需单独成行，不要留到末尾。仍需继续则不写标识。`;
+    const end = `保持回复格式和开头结构。仅当本段核心在本轮确已解决、被明确拒绝或失效时，在正文开头或第一句话中尽早插入一次 ${token}，无需单独成行，不要留到末尾。仅仅登场、对话暂停、得到一条线索或正等玩家决定时仍可继续，不写标识。`;
     if (remind && !due) return '【当前事件收尾提醒】请优先考虑在本轮自然收尾，允许保留余波。若仍有必要，可以继续展开。\n' + end;
     if (!due) return end;
     return (track.ending === 'smart'
-        ? '【当前事件收尾提醒】已达到预计长度，优先考虑自然收尾；仍有必要时可继续。'
-        : '【当前事件进入收尾阶段】本轮自然结束当前事件，允许保留余波，不替玩家决定行动。') + '\n' + end;
+        ? '【当前事件收尾提醒】已达到预计长度。有落点就让这一幕停下，关键选择未作或玩家仍在深入时可以继续。'
+        : '【当前事件进入收尾阶段】本轮停在一个自然落点，未决问题留给玩家，允许保留余波，不另开新事件。') + '\n' + end;
 }
 
 export function validFloor(m, ended = false) {

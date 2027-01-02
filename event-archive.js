@@ -7,7 +7,7 @@ const pendingRenames = 'random_event_director_chat_renames_v1';
 // Only event data belongs here. In particular, never copy the whole chat,
 // API configuration, prompt previews, discussion, or worldbook index.
 const fields = [
-    'eventPool', 'poolScene', 'poolFocusId', 'poolGenerated', 'eventPoolGenerationTurn',
+    'eventPool', 'poolScene', 'poolFocusId', 'poolGenerated', 'eventPoolGenerationTurn', 'storyReplayTurn',
     'poolRefreshTurns', 'pendingEvent', 'recentEvent', 'majorEvent', 'progression',
     'storyEpisode', 'storyHalted', 'storyPoolReferenceKey', 'storyPoolDate',
     'storyReferenceLabel', 'storyReferenceKey', 'storyDate', 'nextStoryPool',

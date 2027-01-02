@@ -49,10 +49,7 @@ export function setupTour(settings, director, context, startButton, navigate) {
             || settings.querySelector('.red-headers')?.dataset.busy === 'true';
         if (key === 'adapt') next.textContent = adapted(context(), preset()) ? '下一步' : '跳过适配';
         if (key === 'api') {
-            const saved = director.connection?.read();
-            next.disabled = !configured() || ['endpoint','model','apiKey'].some(k =>
-                settings.querySelector('[data-connection="' + k + '"]').value.trim() !== saved[k]) || ['nonStreaming','excludeSampling','isolatedEnvironment'].some(k =>
-                settings.querySelector('[data-connection="' + k + '"]').checked !== !!saved[k]);
+            next.disabled = !configured() || settings.querySelector('.red-connection')?.dataset.pending === 'true';
         }
         if (key === 'plays') {
             next.disabled = !chosen();
