@@ -134,3 +134,93 @@ test('<story_scene><locator>...</locator>※CY12345※正文...<ending_draft>...
     assert.ok(progressLength(shortStoryWithLongDraft) < 500, '<ending_draft> 与 <wlog> 不得计入有效推进字数');
     assert.equal(cleanedNarrative(shortStoryWithLongDraft).includes('草稿注水'), false);
 });
+
+test('误回声的只读数据库中文/混合标签（记忆回溯等 8 类）在正文清洗、recent_story 提取（含 fullLatest）与 500 字进度门槛中被彻底剥离', async () => {
+    const { requestReading, learnReading } = await import('../story-text.js');
+    const readonlyDbTags = [
+        '记忆回溯',
+        '已发生的事件概览',
+        '最新数据与记录',
+        '备忘录note',
+        '已学会的技能',
+        '已登场角色',
+        '重要角色索引',
+        '已出现的重要物品列表',
+    ];
+
+    const leakedBlocks = readonlyDbTags
+        .map((tag, idx) => `<${tag}>\n# 只读表_${idx}\n| 时间跨度 | 纪要 | 编码索引 |\n|---|---|---|\n| 2011-04-15 | ${'误回声数据库记录'.repeat(30)} | AM-00${idx + 1} |\n</${tag}>`)
+        .join('\n');
+
+    const pollutedReply = [
+        '<act_block idx="1"><acg_think>内部构思</acg_think><story_driver>[审稿]</story_driver>',
+        '<story_scene><locator>玄关</locator>桐乃收起手机，匆匆擦肩而过。<ending_draft>草稿段落</ending_draft></story_scene>',
+        '<wlog>世界日志</wlog><status>状态栏</status><affinity>好感度</affinity></act_block>',
+        '<act_block idx="6"><selection>1. 叫住她</selection>',
+        leakedBlocks,
+        '<UpdateVariable>_.set("k", 1)</UpdateVariable></act_block>',
+    ].join('\n');
+
+    // 1. cleanNarrativeText 在常规模式与 latest=true 模式下均彻底剔除 8 类只读数据库标签
+    const cleanedNormal = cleanNarrativeText(pollutedReply, false);
+    const cleanedLatest = cleanNarrativeText(pollutedReply, true);
+    for (const tag of readonlyDbTags) {
+        assert.equal(cleanedNormal.includes(tag), false, `cleanNarrativeText(false) 不得残留 <${tag}>`);
+        assert.equal(cleanedLatest.includes(tag), false, `cleanNarrativeText(true) 不得残留 <${tag}>`);
+    }
+    assert.equal(cleanedNormal.includes('误回声数据库记录'), false);
+    assert.equal(cleanedNormal.includes('AM-001'), false);
+    assert.equal(cleanedLatest.includes('误回声数据库记录'), false);
+    assert.ok(cleanedNormal.includes('桐乃收起手机，匆匆擦肩而过。'));
+    // latest=true 保留合法 <status>，但绝不保留 <记忆回溯> 等只读数据库回声块
+    assert.ok(cleanedLatest.includes('<status>状态栏</status>'));
+
+    // 2. 误回声的大量纪要表绝不会虚增 MIN_PROGRESS_LENGTH = 500
+    const pollutedMessage = {
+        is_user: false,
+        is_system: false,
+        gen_finished: 'done',
+        mes: pollutedReply,
+    };
+    assert.ok(progressLength(pollutedMessage) < 500, '误输出的 <记忆回溯> 等只读表不得计入 500 字推进门槛');
+
+    // 3. reading 在 local、smart(include/exclude) 与 fullLatest=true 下均不会让 <记忆回溯> 污染 recent_story
+    const ctx = {
+        mainApi: 'openai',
+        getPresetManager: () => ({ getSelectedPresetName: () => 'MieMiePreset' }),
+        chat: [
+            { is_user: false, mes: '开场' },
+            { is_user: true, mes: '低头回短信撞上京介。' },
+            { is_user: false, gen_finished: 'done', mes: pollutedReply },
+        ],
+    };
+
+    const localPlan = reading(ctx, { smartExtract: false }, false, false);
+    assert.equal(localPlan.recent.at(-1).text.includes('误回声数据库记录'), false);
+
+    const fullLatestPlan = reading(ctx, { smartExtract: false }, false, true);
+    assert.equal(fullLatestPlan.recent.at(-1).text.includes('误回声数据库记录'), false);
+
+    const smartExcludePlan = reading(ctx, {
+        smartExtract: true,
+        textRule: {
+            preset: 'MieMiePreset',
+            mode: 'exclude',
+            include: [],
+            exclude: ['记忆回溯', '备忘录note'],
+            bilingual: false,
+        },
+    });
+    assert.equal(smartExcludePlan.extractionMode, 'smart');
+    assert.equal(smartExcludePlan.recent.at(-1).text.includes('误回声数据库记录'), false);
+
+    // 4. learnReading 拒绝把 <记忆回溯> 或 <备忘录note> 误学习为正文 include 容器
+    const learnState = { smartExtract: true };
+    const learnPlan = reading(ctx, learnState, true);
+    const learnMessages = [];
+    requestReading(learnMessages, learnPlan);
+    learnReading(learnMessages, {
+        extraction: { mode: 'include', include: ['记忆回溯'], exclude: [], bilingual: false },
+    }, learnState);
+    assert.equal(learnState.textRule, undefined, '只读数据库回声标签不得被误学习为正文 include 容器');
+});

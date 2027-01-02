@@ -2,14 +2,15 @@ import { floorMarker } from './floor-markers.js';
 
 // Keep raw samples only for the lifetime of this pool request, never in chat metadata.
 const pending = new WeakMap();
-const name = /^[\p{L}_][\p{L}\p{N}_-]{0,47}$/u;
+const name = /^[\p{L}\u4e00-\u9fff_][\p{L}\p{N}\u4e00-\u9fff_-]{0,47}$/u;
 const narrative = /^(content|story_scene|now_plot|story|maintext|正文|剧情|parallel_line|locator|scene_time)$/i;
 const reasoning = new Set('think thinking thought reasoning analysis acg_think chain_of_thought draft ending_draft story_driver combat_driver combat_cot adversary_cot parallel_line_drive 思考 思维链 推理过程'.split(' '));
-const patches = new Set('update updatevariable jsonpatch json_patch variables stat_data delta_data ta_graph_delta mvu statusplaceholderimpl openingplaceholder selection secure_log lore_search bbs_items bbs_vars customfunction worldcustomfunction 变量更新'.split(' '));
-const auxiliary = new Set([...patches, ...'status statusbar special_status wlog npc_log option options choices advice tool_call tool_calls function_call summary memory_log affinity 状态栏'.split(' ')]);
+const readonlyDbEcho = '记忆回溯 已发生的事件概览 最新数据与记录 备忘录note 已学会的技能 已登场角色 重要角色索引 已出现的重要物品列表'.split(' ');
+const patches = new Set([...'update updatevariable jsonpatch json_patch variables stat_data delta_data ta_graph_delta mvu statusplaceholderimpl openingplaceholder selection secure_log lore_search bbs_items bbs_vars customfunction worldcustomfunction 变量更新'.split(' '), ...readonlyDbEcho]);
+const auxiliary = new Set([...patches, ...'status statusbar special_status wlog npc_log option options choices advice tool_call tool_calls function_call summary memory_log affinity 状态栏'.split(' '), ...readonlyDbEcho]);
 
 function dropBlocks(text, names, recoverReasoning = false) {
-    const tags = /<!--[\s\S]*?(?:-->|$)|<(\/?)([\p{L}_][\p{L}\p{N}_-]*)(?:\s[^<>]*?)?\s*(\/?)>/gu;
+    const tags = /<!--[\s\S]*?(?:-->|$)|<(\/?)([\p{L}\u4e00-\u9fff_][\p{L}\p{N}\u4e00-\u9fff_-]*)(?:\s[^<>]*?)?\s*(\/?)>/gu;
     let start = 0, kept = [], stack = [];
     for (const match of text.matchAll(tags)) {
         if (!match[2]) {
@@ -62,7 +63,7 @@ export function cleanedNarrative(message) {
     return cleaned;
 }
 
-const containsText = text => /\S/u.test(text.replace(/<\/?[\p{L}_][\p{L}\p{N}_-]*(?:\s[^<>]*?)?\s*\/?>/gu, ''));
+const containsText = text => /\S/u.test(text.replace(/<\/?[\p{L}\u4e00-\u9fff_][\p{L}\p{N}\u4e00-\u9fff_-]*(?:\s[^<>]*?)?\s*\/?>/gu, ''));
 export function hasNarrativeContent(value) {
     return containsText(value && typeof value === 'object' ? cleanedNarrative(value) : cleanNarrativeText(value));
 }
@@ -106,7 +107,7 @@ function extract(text, rule) {
     }
     // Untagged text is valid. If wrappers appear later, ask again on the next pool.
     if (!rule.include.length && !rule.exclude.length && !rule.bilingual
-        && /<[\p{L}_][^<>]*>|☆‹/u.test(text)) return null;
+        && /<[\p{L}\u4e00-\u9fff_][^<>]*>|☆‹/u.test(text)) return null;
     body = body.replace(/<!--[\s\S]*?-->/g, '').trim();
     return body || null;
 }
