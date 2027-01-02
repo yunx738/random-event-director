@@ -22,17 +22,17 @@ function makeToken() {
     return '※CY' + number.toString(36).toUpperCase().padStart(7, '0').slice(-5) + '※';
 }
 
-const PRE_BLOCK_OR_TEXT_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>|[^<]+|</gi;
-const PRE_BLOCK_RE = /<pre\b[^>]*>[\s\S]*?<\/pre>/gi;
+const PRE_BLOCK_OR_TEXT_RE = /<(pre|story_driver|acg_think|combat_driver|lore_search|parallel_line_drive|ending_draft)\b[^>]*>[\s\S]*?<\/\1\s*>|[^<]+|</gi;
+const PRE_BLOCK_RE = /<(pre|story_driver|acg_think|combat_driver|lore_search|parallel_line_drive|ending_draft)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 
-function hasTokenOutsidePre(text, token) {
+export function hasTokenOutsidePre(text, token) {
     if (typeof text !== 'string' || !token) return false;
     return text.replace(PRE_BLOCK_RE, '').includes(token);
 }
 
 export function stripTokenOutsidePre(text, token) {
     if (typeof text !== 'string' || !token) return text;
-    return text.replace(PRE_BLOCK_OR_TEXT_RE, part => /^<pre\b/i.test(part) ? part : part.replaceAll(token, ''));
+    return text.replace(PRE_BLOCK_OR_TEXT_RE, (part, tag) => tag ? part : part.replaceAll(token, ''));
 }
 
 export function peekAndStripDraftEndToken(message, track) {
